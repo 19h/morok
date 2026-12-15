@@ -127,3 +127,65 @@ declare void @external()
     CHECK_FALSE(morok::passes::faultPagedPayloadModule(*M, p, rng));
     CHECK_FALSE(verifyModule(*M));
 }
+
+TEST_CASE("faultPagedPayloadModule rewrites canonicalized 1-index i8 GEP, "
+          "2-index array GEP, and direct byte-0 loads") {
+    LLVMContext ctx;
+    auto M = parse(ctx, R"ir(
+@morok.vm.bytecode.mix = private constant [16 x i8] c"\01\02\03\04\05\06\07\08\09\0A\0B\0C\0D\0E\0F\10"
+
+define i8 @morok.vm.mix.exec(i32 %pc) {
+entry:
+  %idx64 = sext i32 %pc to i64
+  %p1 = getelementptr inbounds i8, ptr @morok.vm.bytecode.mix, i64 %idx64
+  %b1 = load volatile i8, ptr %p1, align 1
+  %p2 = getelementptr inbounds [16 x i8], ptr @morok.vm.bytecode.mix, i32 0, i32 %pc
+  %b2 = load volatile i8, ptr %p2, align 1
+  %b0 = load volatile i8, ptr @morok.vm.bytecode.mix, align 1
+  %x = xor i8 %b1, %b2
+  %y = xor i8 %x, %b0
+  ret i8 %y
+}
+)ir");
+
+    auto rng = makeRng(0xF00D8);
+    morok::passes::FaultPagedPayloadParams p;
+    p.enabled = true;
+    p.probability = 100;
+    p.page_size = 16;
+
+    CHECK(morok::passes::faultPagedPayloadModule(*M, p, rng));
+    Function *Accessor = M->getFunction("morok.fpp.load.mix");
+    REQUIRE(Accessor != nullptr);
+    Function *Helper = M->getFunction("morok.vm.mix.exec");
+    REQUIRE(Helper != nullptr);
+    CHECK(countCallsTo(*Helper, "morok.fpp.load.mix") == 3u);
+    CHECK_FALSE(verifyModule(*M));
+}
+
+TEST_CASE("faultPagedPayloadModule ignores non-byte-stride GEPs") {
+    LLVMContext ctx;
+    auto M = parse(ctx, R"ir(
+@morok.vm.bytecode.bad = private constant [16 x i8] c"\01\02\03\04\05\06\07\08\09\0A\0B\0C\0D\0E\0F\10"
+
+define i8 @morok.vm.bad.exec(i32 %pc) {
+entry:
+  %p1 = getelementptr [16 x i8], ptr @morok.vm.bytecode.bad, i32 %pc
+  %b1 = load volatile i8, ptr %p1, align 1
+  %p2 = getelementptr [16 x i8], ptr @morok.vm.bytecode.bad, i32 1, i32 %pc
+  %b2 = load volatile i8, ptr %p2, align 1
+  %x = xor i8 %b1, %b2
+  ret i8 %x
+}
+)ir");
+
+    auto rng = makeRng(0xF00D9);
+    morok::passes::FaultPagedPayloadParams p;
+    p.enabled = true;
+    p.probability = 100;
+    p.page_size = 16;
+
+    CHECK_FALSE(morok::passes::faultPagedPayloadModule(*M, p, rng));
+    CHECK(M->getFunction("morok.fpp.load.bad") == nullptr);
+    CHECK_FALSE(verifyModule(*M));
+}

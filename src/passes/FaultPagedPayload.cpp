@@ -519,11 +519,27 @@ Function *createAccessor(Module &M, Payload &P,
 }
 
 Value *bytecodeIndex(Value *Ptr, GlobalVariable *Bytecode) {
-    auto *GEP = dyn_cast<GEPOperator>(Ptr->stripPointerCasts());
-    if (!GEP || GEP->getPointerOperand()->stripPointerCasts() != Bytecode ||
-        GEP->getNumIndices() < 2)
+    Value *Stripped = Ptr->stripPointerCasts();
+    if (Stripped == Bytecode)
+        return ConstantInt::get(Type::getInt32Ty(Bytecode->getContext()), 0);
+    auto *GEP = dyn_cast<GEPOperator>(Stripped);
+    if (!GEP || GEP->getPointerOperand()->stripPointerCasts() != Bytecode)
         return nullptr;
-    return GEP->getOperand(GEP->getNumOperands() - 1);
+    if (GEP->hasAllZeroIndices())
+        return ConstantInt::get(Type::getInt32Ty(Bytecode->getContext()), 0);
+    if (GEP->getNumIndices() == 1) {
+        if (GEP->getSourceElementType()->isIntegerTy(8))
+            return GEP->getOperand(1);
+        return nullptr;
+    }
+    if (GEP->getNumIndices() == 2) {
+        auto *ArrTy = dyn_cast<ArrayType>(GEP->getSourceElementType());
+        auto *FirstIdx = dyn_cast<ConstantInt>(GEP->getOperand(1));
+        if (ArrTy && ArrTy->getElementType()->isIntegerTy(8) && FirstIdx &&
+            FirstIdx->isZero())
+            return GEP->getOperand(2);
+    }
+    return nullptr;
 }
 
 Value *asI32(Builder &B, Value *V) {
