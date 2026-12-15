@@ -4,11 +4,14 @@
 # components to concrete libraries.
 #==============================================================================
 
-morok_llvm_map_components(_llvm_libs core support irreader asmparser transformutils analysis)
+morok_llvm_map_components(_llvm_libs core support irreader asmparser transformutils analysis passes)
 
 morok_add_unit_test(morok_ir_tests
   SOURCES
     test_passes.cpp
+    test_ir_torture_passes.cpp
+    test_ir_torture_pipeline.cpp
+    test_ir_torture_canonical.cpp
     test_returnless_dispatch.cpp
     test_code_region_kdf.cpp
     test_misleading_metadata.cpp

@@ -14,6 +14,8 @@
 #include "morok/passes/SelfChecksumConstants.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+
+#include "morok/ir/InstUtil.hpp"
 #include "morok/passes/CodeRegionKdf.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
 
@@ -1036,9 +1038,8 @@ bool bindLeafHelpersToSeal(Module &M, ir::IRRandom &Rng) {
             // the call and the ret; folding the seal into its operand would insert
             // ops there and break the backend's tail-call lowering.  Leave such
             // returns alone (other returns in the function are still bound).
-            if (auto *CI = dyn_cast<CallInst>(RI->getReturnValue()))
-                if (CI->isMustTailCall())
-                    continue;
+            if (ir::isMustTailReturn(*RI))
+                continue;
             IRBuilder<> B(RI);
             Value *RV = RI->getReturnValue();
             Value *Delta =

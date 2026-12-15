@@ -12,6 +12,8 @@
 
 #include "morok/passes/UniformPrimitiveLowering.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "morok/passes/ArithmeticTables.hpp"
 
 #include "llvm/ADT/SmallVector.h"
@@ -70,6 +72,9 @@ std::vector<BasicBlock *> successorsOf(Instruction &Term) {
 bool eligibleTerminator(Instruction &Term, BasicBlock *Entry) {
     if (!isa<UncondBrInst, CondBrInst>(&Term) && !isa<SwitchInst>(&Term))
         return false;
+    if (auto *Sw = dyn_cast<SwitchInst>(&Term))
+        if (Sw->getNumCases() > 256)
+            return false;
     BasicBlock *Parent = Term.getParent();
     if (!Parent || Parent->isEHPad() || Parent->isLandingPad() ||
         generatedBlock(*Parent))
@@ -143,12 +148,17 @@ void lowerBranchSite(
         Target, static_cast<unsigned>(Site.successors.size()));
     for (BasicBlock *Succ : Site.successors)
         IB->addDestination(Succ);
+    ir::deduplicateSuccessorPhis(*Term);
     Term->eraseFromParent();
 }
 
 bool lowerBranches(Function &F, const UniformLowerParams &Params,
                    ir::IRRandom &rng) {
-    if (Params.branch_probability == 0 || Params.max_branches == 0)
+    if (Params.branch_probability == 0 || Params.max_branches == 0 ||
+        ir::usesFuncletEH(F))
+        return false;
+    if (F.getParent() &&
+        F.getParent()->getDataLayout().getProgramAddressSpace() != 0)
         return false;
 
     const std::uint32_t BranchLimit =
@@ -188,7 +198,8 @@ bool lowerBranches(Function &F, const UniformLowerParams &Params,
 bool uniformPrimitiveLowerFunction(Function &F,
                                    const UniformLowerParams &Params,
                                    ir::IRRandom &rng) {
-    if (F.isDeclaration() || F.getName().starts_with("morok."))
+    if (F.isDeclaration() || F.getName().starts_with("morok.") ||
+        F.hasFnAttribute(Attribute::Naked))
         return false;
 
     bool Changed = false;

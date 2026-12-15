@@ -177,9 +177,11 @@ std::uint32_t laneCount(Type *SrcTy, Type *DstTy, const VecParams &params) {
 Constant *junkScalar(Type *Ty, ir::IRRandom &rng) {
     if (auto *IT = dyn_cast<IntegerType>(Ty))
         return ConstantInt::get(IT, static_cast<std::uint64_t>(rng.next()));
+    // Keep floating-point junk lanes within [0.0, 127.0] so fptosi/fptoui to
+    // i8 cannot overflow and raise FE_INVALID when FP traps are enabled.
     const double V =
-        static_cast<double>(static_cast<std::int32_t>(rng.next() & 0xffffu)) /
-        257.0;
+        static_cast<double>(static_cast<std::int32_t>(rng.next() & 0x7fffu)) /
+        259.0;
     return ConstantFP::get(Ty, V);
 }
 

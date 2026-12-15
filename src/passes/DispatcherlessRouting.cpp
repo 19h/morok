@@ -14,6 +14,8 @@
 
 #include "morok/passes/DispatcherlessRouting.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -93,7 +95,7 @@ bool eligibleTerminator(Instruction &Term, BasicBlock *Entry) {
     if (isa<UncondBrInst, CondBrInst>(&Term)) {
         // Both direct branch forms have at least one successor.
     } else if (auto *Sw = dyn_cast<SwitchInst>(&Term)) {
-        if (Sw->getNumSuccessors() == 0)
+        if (Sw->getNumSuccessors() == 0 || Sw->getNumCases() > 256)
             return false;
     } else {
         return false;
@@ -319,7 +321,8 @@ void rewriteSite(RouteSite &Site, RoutingState &State,
     auto *TableTy = cast<ArrayType>(State.table->getValueType());
 
     Value *Target = selectedIndex(B, *Term, State.idOf);
-    Value *Token = tokenFor(B, State, *Term, Params, rng);
+    Value *Token = B.CreateFreeze(tokenFor(B, State, *Term, Params, rng),
+                                  "morok.dlf.freeze");
     Value *Next =
         B.CreateXor(Target, volatileCancel(B, State, Token), "morok.dlf.next");
     B.CreateStore(Next, State.state);
@@ -333,6 +336,7 @@ void rewriteSite(RouteSite &Site, RoutingState &State,
     auto *IB = B.CreateIndirectBr(Dest, static_cast<unsigned>(Dests.size()));
     for (BasicBlock *Succ : Dests)
         IB->addDestination(Succ);
+    ir::deduplicateSuccessorPhis(*Term);
     Term->eraseFromParent();
 }
 
@@ -342,7 +346,11 @@ bool dispatcherlessRoutingFunction(Function &F,
                                    const DispatcherlessRoutingParams &params,
                                    ir::IRRandom &rng) {
     if (F.isDeclaration() || F.getName().starts_with("morok.") ||
+        F.hasFnAttribute(Attribute::Naked) || ir::usesFuncletEH(F) ||
         params.probability == 0 || params.max_routes == 0)
+        return false;
+    if (F.getParent() &&
+        F.getParent()->getDataLayout().getProgramAddressSpace() != 0)
         return false;
 
     const std::uint32_t RouteLimit =

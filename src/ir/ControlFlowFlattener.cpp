@@ -24,9 +24,13 @@ namespace morok::ir {
 namespace {
 
 bool isFlattenable(Function &F) {
-    if (F.size() < 2)
+    if (F.size() < 2 || F.hasFnAttribute(Attribute::Naked))
+        return false;
+    if (F.getEntryBlock().getTerminator()->getNumSuccessors() == 0)
         return false;
     for (BasicBlock &bb : F) {
+        if (bb.hasAddressTaken())
+            return false;
         Instruction *term = bb.getTerminator();
         if (isa<InvokeInst>(term) || isa<IndirectBrInst>(term) ||
             isa<CallBrInst>(term) || isa<CatchSwitchInst>(term) ||

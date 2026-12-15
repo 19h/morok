@@ -177,7 +177,9 @@ void collectPointerTargets(Function &F, const DataLayout &DL,
                 for (unsigned Arg = 0; Arg < CB->arg_size(); ++Arg) {
                     // A swifterror call argument must remain a direct reference
                     // to a swifterror alloca/parameter; never launder it.
-                    if (CB->paramHasAttr(Arg, Attribute::SwiftError))
+                    if (CB->paramHasAttr(Arg, Attribute::SwiftError) ||
+                        CB->paramHasAttr(Arg, Attribute::InAlloca) ||
+                        CB->paramHasAttr(Arg, Attribute::Preallocated))
                         continue;
                     if (CB->getArgOperand(Arg)->getType()->isPointerTy())
                         addPointerOperand(
@@ -207,6 +209,11 @@ bool canLaunderScalar(const Instruction &I) {
     if (const auto *CI = dyn_cast<CallInst>(&I))
         if (CI->isMustTailCall())
             return false;
+    if (isa<BitCastInst>(&I)) {
+        if (const auto *Prev = dyn_cast_or_null<CallInst>(I.getPrevNode()))
+            if (Prev->isMustTailCall())
+                return false;
+    }
     if (isPassGenerated(&I))
         return false;
 

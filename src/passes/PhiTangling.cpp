@@ -55,11 +55,17 @@ bool eligiblePhi(const PHINode &PN) {
         return false;
     if (PN.getNumIncomingValues() < 2)
         return false;
+    const BasicBlock *Parent = PN.getParent();
+    if (!Parent || Parent->isEHPad() || Parent->isLandingPad())
+        return false;
 
     for (unsigned i = 0; i < PN.getNumIncomingValues(); ++i) {
         BasicBlock *Pred = PN.getIncomingBlock(i);
-        if (!Pred || Pred->isEHPad() || Pred->isLandingPad() ||
-            isa<InvokeInst>(Pred->getTerminator()))
+        if (!Pred || Pred->isEHPad() || Pred->isLandingPad())
+            return false;
+        const Instruction *Term = Pred->getTerminator();
+        if (isa<InvokeInst>(Term) || isa<CallBrInst>(Term) ||
+            isa<CatchSwitchInst>(Term))
             return false;
     }
     return true;

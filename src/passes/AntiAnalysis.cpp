@@ -9,6 +9,7 @@
 
 #include "morok/passes/AntiAnalysis.hpp"
 
+#include "morok/ir/InstUtil.hpp"
 #include "morok/ir/SymbolCloak.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
 #include "morok/runtime/PlatformRuntime.hpp"
@@ -9015,7 +9016,8 @@ bool insertAntiHookGotRecheckSites(Module &M, Function *Probe,
     for (Function &F : M) {
         if (sites.size() >= kMaxProbeSites)
             break;
-        if (!isPrologueProbeCandidate(F) || directlyRecursive(F))
+        if (!isPrologueProbeCandidate(F) || directlyRecursive(F) ||
+            F.hasFnAttribute(Attribute::Naked) || ir::usesFuncletEH(F))
             continue;
         SmallPtrSet<BasicBlock *, 32> loopBlocks = naturalLoopBlocks(F);
         for (BasicBlock &BB : F) {
@@ -9024,7 +9026,8 @@ bool insertAntiHookGotRecheckSites(Module &M, Function *Probe,
             if (BB.isEHPad() || BB.isLandingPad() || loopBlocks.contains(&BB))
                 continue;
             if (auto *ret = dyn_cast<ReturnInst>(BB.getTerminator()))
-                sites.push_back(ret);
+                if (!ir::isMustTailReturn(*ret))
+                    sites.push_back(ret);
         }
     }
 
@@ -17266,8 +17269,16 @@ Function *antiDebugProbe(Module &M, GlobalVariable *State, ir::IRRandom &rng,
 
 bool isProbeInsertionPoint(Instruction &I) {
     if (isa<PHINode>(I) || isa<AllocaInst>(I) || I.isTerminator() ||
-        I.isEHPad())
+        I.isEHPad() || isa<LandingPadInst>(I))
         return false;
+    if (const auto *CI = dyn_cast<CallInst>(&I))
+        if (CI->isMustTailCall())
+            return false;
+    if (isa<BitCastInst>(I)) {
+        if (const auto *Prev = dyn_cast_or_null<CallInst>(I.getPrevNode()))
+            if (Prev->isMustTailCall())
+                return false;
+    }
     return true;
 }
 
@@ -17316,7 +17327,8 @@ bool insertAntiDebugCallsiteProbes(Module &M, Function *Probe,
         if (sites.size() >= kMaxProbeSites)
             break;
         if (F.isDeclaration() || F.hasAvailableExternallyLinkage() ||
-            F.getName().starts_with("morok."))
+            F.getName().starts_with("morok.") ||
+            F.hasFnAttribute(Attribute::Naked) || ir::usesFuncletEH(F))
             continue;
         if (directlyRecursive(F))
             continue;
@@ -17499,7 +17511,8 @@ bool insertStagedRecheckSites(Module &M, Function *Probe, StringRef Stem,
         if (sites.size() >= kMaxProbeSites)
             break;
         if (F.isDeclaration() || F.hasAvailableExternallyLinkage() ||
-            F.getName().starts_with("morok.") || directlyRecursive(F))
+            F.getName().starts_with("morok.") || directlyRecursive(F) ||
+            F.hasFnAttribute(Attribute::Naked) || ir::usesFuncletEH(F))
             continue;
 
         SmallPtrSet<BasicBlock *, 32> loopBlocks = naturalLoopBlocks(F);

@@ -6,6 +6,8 @@
 
 #include "morok/passes/IndirectBranch.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
@@ -118,7 +120,12 @@ Value *switchIndex(IRBuilder<> &B, SwitchInst *sw,
 
 bool indirectBranchFunction(Function &F, const IndirParams &params,
                             ir::IRRandom &rng) {
+    if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked) ||
+        ir::usesFuncletEH(F))
+        return false;
     Module &M = *F.getParent();
+    if (M.getDataLayout().getProgramAddressSpace() != 0)
+        return false;
     LLVMContext &ctx = F.getContext();
     auto *ptrTy = PointerType::getUnqual(ctx);
     auto *i64 = Type::getInt64Ty(ctx);
@@ -165,6 +172,7 @@ bool indirectBranchFunction(Function &F, const IndirParams &params,
             B.CreateIndirectBr(dest, static_cast<unsigned>(tableOrder.size()));
         for (BasicBlock *succ : tableOrder)
             ib->addDestination(succ);
+        ir::deduplicateSuccessorPhis(*target.term);
         target.term->eraseFromParent();
         changed = true;
     }

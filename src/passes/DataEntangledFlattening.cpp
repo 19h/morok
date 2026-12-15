@@ -182,6 +182,7 @@ Value *mixedToken(IRBuilder<> &B, AllocaInst *StateVar, std::uint32_t CurrentId,
 
 Value *shadowedCancel(IRBuilder<> &B, AllocaInst *Shadow, Value *Token) {
     auto *I32 = B.getInt32Ty();
+    Token = B.CreateFreeze(Token, "entfla.token.freeze");
     Value *Slot0 = shadowSlot(B, Shadow, 0, "entfla.shadow.slot0");
     Value *Slot1 = shadowSlot(B, Shadow, 1, "entfla.shadow.slot1");
 

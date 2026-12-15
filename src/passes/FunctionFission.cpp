@@ -184,6 +184,8 @@ bool functionFissionFunction(Function &F, const FunctionFissionParams &params,
         G->addFnAttr(kPartAttr);
         // Keep the split: stop the later inliner from fusing the part back into
         // the (now smaller) caller, which would undo the boundary obfuscation.
+        G->removeFnAttr(Attribute::AlwaysInline);
+        G->removeFnAttr(Attribute::InlineHint);
         G->addFnAttr(Attribute::NoInline);
         ++Done;
         Changed = true;

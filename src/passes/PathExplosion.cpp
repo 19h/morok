@@ -12,6 +12,8 @@
 
 #include "morok/passes/PathExplosion.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -96,7 +98,7 @@ IntegerType *integerCarrierForFp(Type *Ty) {
     return nullptr;
 }
 
-Value *asI64(IRBuilder<NoFolder> &B, Value *V) {
+Value *asI64(IRBuilder<NoFolder> &B, Value *V, const DataLayout &DL) {
     auto *I64 = B.getInt64Ty();
     if (V->getType() == I64)
         return V;
@@ -105,8 +107,11 @@ Value *asI64(IRBuilder<NoFolder> &B, Value *V) {
             return B.CreateZExt(V, I64, "morok.path.seed.zext");
         return B.CreateTrunc(V, I64, "morok.path.seed.trunc");
     }
-    if (V->getType()->isPointerTy())
+    if (V->getType()->isPointerTy()) {
+        if (!ir::isSafePtrToInt(V, DL))
+            return nullptr;
         return B.CreatePtrToInt(V, I64, "morok.path.seed.ptr");
+    }
     if (isSupportedScalarFp(V->getType())) {
         auto *CarrierTy = integerCarrierForFp(V->getType());
         if (!CarrierTy)
@@ -121,13 +126,12 @@ Value *asI64(IRBuilder<NoFolder> &B, Value *V) {
 
 Value *buildInputSeed(IRBuilder<NoFolder> &B, Function &F, ir::IRRandom &rng) {
     auto *I64 = B.getInt64Ty();
+    const DataLayout &DL = F.getParent()->getDataLayout();
     Value *Seed = ConstantInt::get(I64, rng.next());
     for (Argument &Arg : F.args()) {
-        // A swifterror pointer may only be loaded/stored or used in select/phi;
-        // ptrtoint on it (via asI64) fails the verifier.
         if (Arg.hasSwiftErrorAttr())
             continue;
-        Value *Term = asI64(B, &Arg);
+        Value *Term = asI64(B, &Arg, DL);
         if (!Term)
             continue;
         Value *Salt = ConstantInt::get(I64, rng.next());
@@ -254,8 +258,12 @@ void buildDecoy(Function &F, BasicBlock *DecoyEntry, BasicBlock *Body,
 bool pathExplosionFunction(Function &F, const PathExplosionParams &params,
                            ir::IRRandom &rng) {
     if (F.isDeclaration() || F.getName().starts_with("morok.") ||
+        F.hasFnAttribute(Attribute::Naked) || ir::usesFuncletEH(F) ||
         params.probability == 0 || params.max_blocks == 0 ||
         params.max_iterations == 0)
+        return false;
+    if (F.getParent() &&
+        F.getParent()->getDataLayout().getProgramAddressSpace() != 0)
         return false;
 
     std::vector<BasicBlock *> blocks;

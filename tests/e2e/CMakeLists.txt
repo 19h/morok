@@ -628,6 +628,34 @@ set_tests_properties("e2e/timing_false_positive_clean_run" PROPERTIES
 # raw syscalls — so target-specific skips are explicit and kept out of the
 # Darwin job, which sweeps every tracked program.
 if(EXISTS "${PROJECT_SOURCE_DIR}/programs")
+  # Fast dedicated E2E differential checks for the C and C++ IR torture
+  # workloads (run clean vs obfuscated with the target's max/portable config).
+  add_test(NAME "e2e/torture_c_differential"
+    COMMAND bash "${_driver}"
+            "${CMAKE_C_COMPILER}"
+            "$<TARGET_FILE:morok_plugin>"
+            "${_sysroot}"
+            "${PROJECT_SOURCE_DIR}/programs/ir_torture_expressions.c"
+            "${_max_setting}"
+            7331)
+  set_tests_properties("e2e/torture_c_differential" PROPERTIES
+    LABELS "e2e;max"
+    REQUIRED_FILES "$<TARGET_FILE:morok_plugin>"
+    TIMEOUT 120)
+
+  add_test(NAME "e2e/torture_cpp_differential"
+    COMMAND bash "${_driver}"
+            "${CMAKE_CXX_COMPILER}"
+            "$<TARGET_FILE:morok_plugin>"
+            "${_sysroot}"
+            "${PROJECT_SOURCE_DIR}/programs/ir_torture_cpp_eh_abi.cpp"
+            "${_max_setting}"
+            7332)
+  set_tests_properties("e2e/torture_cpp_differential" PROPERTIES
+    LABELS "e2e;max"
+    REQUIRED_FILES "$<TARGET_FILE:morok_plugin>"
+    TIMEOUT 120)
+
   add_test(NAME "e2e/programs_high_compile"
     COMMAND bash "${_program_sweep}"
             "${CMAKE_C_COMPILER}"

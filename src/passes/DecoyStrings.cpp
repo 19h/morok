@@ -13,6 +13,8 @@
 
 #include "morok/passes/DecoyStrings.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
@@ -400,15 +402,25 @@ bool decoyStringsModule(Module &M, ir::IRRandom &rng) {
                 targets[rng.range(static_cast<std::uint32_t>(targets.size()))];
             BasicBlock &entry = target->getEntryBlock();
 
-            // Pick a random insertion point within the entry block (skip the
-            // first instruction — usually allocas).
-            auto it = entry.begin();
-            if (entry.size() > 1) {
-                std::uint32_t skip =
-                    rng.range(static_cast<std::uint32_t>(entry.size() - 1));
-                // +1 because we already have the begin iterator
-                for (std::uint32_t s = 0;
-                     s < skip && std::next(it) != entry.end(); ++s)
+            auto firstSafe = entry.begin();
+            while (firstSafe != entry.end() && isa<AllocaInst>(*firstSafe))
+                ++firstSafe;
+            auto lastSafe = entry.getTerminator()->getIterator();
+            if (auto *ret = dyn_cast<ReturnInst>(entry.getTerminator())) {
+                if (ir::isMustTailReturn(*ret)) {
+                    auto prev = std::prev(lastSafe);
+                    if (isa<BitCastInst>(&*prev))
+                        prev = std::prev(prev);
+                    lastSafe = prev;
+                }
+            }
+            std::uint32_t safeCount = 0;
+            for (auto scan = firstSafe; scan != lastSafe; ++scan)
+                ++safeCount;
+            auto it = firstSafe;
+            if (safeCount > 0) {
+                std::uint32_t skip = rng.range(safeCount + 1);
+                for (std::uint32_t s = 0; s < skip && it != lastSafe; ++s)
                     ++it;
             }
 

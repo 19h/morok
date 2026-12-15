@@ -15,6 +15,8 @@
 
 #include "morok/passes/StringEncryption.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "morok/ir/SymbolCloak.hpp"
 #include "morok/passes/CodeRegionKdf.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
@@ -454,7 +456,8 @@ void collectUsingFunctions(Value *V, SmallPtrSetImpl<Function *> &Funcs,
                 continue;
             }
 
-            if (isa<ReturnInst>(I) || isa<StoreInst>(I)) {
+            if (isa<ReturnInst>(I) || isa<StoreInst>(I) ||
+                isa<PtrToIntInst>(I)) {
                 Escapes = true;
                 continue;
             }
@@ -1162,6 +1165,13 @@ bool stringEncryptModule(Module &M, const StrEncParams &params,
         // Trigger the decryptor lazily at the entry of every function that
         // references the string.  If the address is baked into static data
         // (no function-entry hook can run first), fall back to an init-time
+        for (Function *UF : users) {
+            if (!UF || UF->isDeclaration())
+                continue;
+            if (ir::usesFuncletEH(*UF) || UF->hasFnAttribute(Attribute::Naked))
+                escapes = true;
+        }
+
         // constructor for that one string.
         if (escapes || users.empty()) {
             // Fallback constructor decryption must complete before any user

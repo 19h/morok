@@ -667,8 +667,11 @@ bool liftableInstruction(const Instruction &I, const BasicBlock &Entry,
 }
 
 bool isEligible(Function &F, const VirtualizationParams &Params) {
-    if (F.isDeclaration() || !candidateFunctionAllowed(F, Params) ||
-        F.hasPersonalityFn() || ir::usesFuncletEH(F))
+    if (F.isDeclaration() || F.hasAvailableExternallyLinkage() ||
+        F.hasFnAttribute(Attribute::Naked) ||
+        F.hasFnAttribute(Attribute::ReturnsTwice) ||
+        !candidateFunctionAllowed(F, Params) || F.hasPersonalityFn() ||
+        ir::usesFuncletEH(F))
         return false;
     if (Params.max_instructions == 0 || Params.max_registers == 0)
         return false;
@@ -695,6 +698,8 @@ bool isEligible(Function &F, const VirtualizationParams &Params) {
     // alongside the args, so we never demote a function we must then reject.
     std::uint32_t ArgsAndArena = static_cast<std::uint32_t>(F.arg_size());
     for (const BasicBlock &BB : F) {
+        if (BB.hasAddressTaken())
+            return false;
         if (!supportedTerminator(*BB.getTerminator()))
             return false;
         for (const Instruction &I : BB) {
@@ -797,8 +802,20 @@ private:
         return Id;
     }
 
+    static bool constantReferencesTls(const Constant *C) {
+        if (!C)
+            return false;
+        if (const auto *GV = dyn_cast<GlobalVariable>(C))
+            return GV->isThreadLocal();
+        for (unsigned I = 0; I < C->getNumOperands(); ++I)
+            if (const auto *Sub = dyn_cast<Constant>(C->getOperand(I)))
+                if (constantReferencesTls(Sub))
+                    return true;
+        return false;
+    }
+
     std::optional<std::uint8_t> materializePointerConstant(Constant *C) {
-        if (!isPtrAS0(C->getType()))
+        if (!isPtrAS0(C->getType()) || constantReferencesTls(C))
             return std::nullopt;
         auto R = newLocalReg();
         if (!R)
@@ -1030,6 +1047,13 @@ bool Lifter::liftLoad(LoadInst &L) {
         return false;
     if (!emit({loadOpForBytes(*Bytes), *D, *Addr, 0, 0}))
         return false;
+    if (auto *IT = dyn_cast<IntegerType>(L.getType())) {
+        if (IT->getBitWidth() < *Bytes * 8u) {
+            D = maskTo(*D, IT->getBitWidth());
+            if (!D)
+                return false;
+        }
+    }
     Local_[&L] = *D;
     return true;
 }
@@ -1067,10 +1091,14 @@ bool Lifter::liftGep(GetElementPtrInst &G) {
             return false;
         const std::uint64_t Stride = TS.getFixedValue();
         if (auto *CI = dyn_cast<ConstantInt>(Idx)) {
+            if (!CI->getValue().isSignedIntN(64))
+                return false;
             ConstOff += CI->getSExtValue() * static_cast<std::int64_t>(Stride);
             continue;
         }
         const unsigned IdxW = Idx->getType()->getIntegerBitWidth();
+        if (IdxW > 64)
+            return false;
         auto IdxReg = materialize(Idx);
         if (!IdxReg)
             return false;
@@ -1423,6 +1451,8 @@ std::optional<Program> Lifter::run() {
         if (Next >= Limit)
             return std::nullopt;
         auto *Count = cast<ConstantInt>(AI->getArraySize());
+        if (!Count->getValue().isIntN(64))
+            return std::nullopt;
         AllocaSpec Spec;
         Spec.type = AI->getAllocatedType();
         Spec.num_elements = Count->getZExtValue();

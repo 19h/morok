@@ -223,6 +223,7 @@ Value *mixedToken(IRBuilder<NoFolder> &B, AllocaInst *StateVar,
 Value *shadowedCancel(IRBuilder<NoFolder> &B, AllocaInst *Shadow,
                       Value *Token) {
     auto *I32 = B.getInt32Ty();
+    Token = B.CreateFreeze(Token, "nistate.token.freeze");
     Value *Slot0 = shadowSlot(B, Shadow, 0, "nistate.shadow.slot0");
     Value *Slot1 = shadowSlot(B, Shadow, 1, "nistate.shadow.slot1");
 

@@ -11,6 +11,8 @@
 
 #include "morok/passes/MqGate.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "morok/core/MqGf2.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
@@ -110,52 +112,66 @@ void shuffleBranches(std::vector<CondBrInst *> &Branches, ir::IRRandom &Rng) {
 
 Value *asInteger(IRBuilder<NoFolder> &B, Value *V) {
     if (V->getType()->isIntegerTy())
-        return V;
-    if (V->getType()->isPointerTy())
-        return B.CreatePtrToInt(V, B.getInt64Ty(), "morok.mq.arg.ptr");
-    if (supportedFloatType(V->getType()))
-        return B.CreateBitCast(V, integerCarrierFor(V->getType()),
+        return B.CreateFreeze(V, "morok.mq.arg.freeze");
+    if (V->getType()->isPointerTy()) {
+        const DataLayout &DL =
+            B.GetInsertBlock()->getModule()->getDataLayout();
+        if (!ir::isSafePtrToInt(V, DL))
+            return nullptr;
+        Value *Frozen = B.CreateFreeze(V, "morok.mq.arg.freeze");
+        return B.CreatePtrToInt(Frozen, B.getInt64Ty(), "morok.mq.arg.ptr");
+    }
+    if (supportedFloatType(V->getType())) {
+        Value *Frozen = B.CreateFreeze(V, "morok.mq.arg.freeze");
+        return B.CreateBitCast(Frozen, integerCarrierFor(V->getType()),
                                "morok.mq.arg.fp");
+    }
     return nullptr;
 }
 
-void collectInputSources(Value *V, unsigned Depth,
+void collectInputSources(Value *V, unsigned Depth, const DataLayout &DL,
                          SmallPtrSetImpl<Value *> &Seen,
                          SmallVectorImpl<Value *> &Sources) {
     if (!V || Depth == 0 || !Seen.insert(V).second)
         return;
+    if (isa<PHINode>(V))
+        return;
     if ((isa<Argument>(V) || isa<LoadInst>(V)) &&
-        (V->getType()->isIntegerTy() || V->getType()->isPointerTy() ||
+        (V->getType()->isIntegerTy() || ir::isSafePtrToInt(V, DL) ||
          supportedFloatType(V->getType()))) {
         Sources.push_back(V);
         return;
     }
     if (auto *I = dyn_cast<Instruction>(V))
         for (Value *Op : I->operands())
-            collectInputSources(Op, Depth - 1, Seen, Sources);
+            collectInputSources(Op, Depth - 1, DL, Seen, Sources);
 }
 
 void collectSources(Function &F, Value *Root,
                     SmallVectorImpl<Value *> &Sources) {
+    const DataLayout &DL = F.getParent()->getDataLayout();
     SmallPtrSet<Value *, 32> Seen;
-    collectInputSources(Root, 8, Seen, Sources);
+    collectInputSources(Root, 8, DL, Seen, Sources);
     if (!Sources.empty())
         return;
     for (Argument &Arg : F.args())
-        if (Arg.getType()->isIntegerTy() || Arg.getType()->isPointerTy() ||
+        if (Arg.getType()->isIntegerTy() || ir::isSafePtrToInt(&Arg, DL) ||
             supportedFloatType(Arg.getType()))
             Sources.push_back(&Arg);
 }
 
 AllocaInst *ensureScratch(Function &F, std::uint32_t Vars) {
+    const std::uint32_t Needed = std::max<std::uint32_t>(Vars, 1);
     for (Instruction &I : F.getEntryBlock())
         if (auto *AI = dyn_cast<AllocaInst>(&I))
             if (AI->getName().starts_with(kScratchName))
-                return AI;
+                if (auto *AT = dyn_cast<ArrayType>(AI->getAllocatedType()))
+                    if (AT->getNumElements() >= Needed)
+                        return AI;
 
     IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
     auto *I8 = B.getInt8Ty();
-    auto *ArrTy = ArrayType::get(I8, std::max<std::uint32_t>(Vars, 1));
+    auto *ArrTy = ArrayType::get(I8, Needed);
     auto *Scratch = B.CreateAlloca(ArrTy, nullptr, kScratchName);
     Scratch->setAlignment(Align(1));
     return Scratch;

@@ -11,6 +11,8 @@
 
 #include "morok/passes/StackRebase.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/Attributes.h"
@@ -237,19 +239,24 @@ IntegerType *intPtrTy(Module &M) {
 Value *asI64(Builder &B, Value *V, Module &M) {
     auto *I64 = B.getInt64Ty();
     if (V->getType() == I64)
-        return V;
-    if (V->getType()->isPointerTy())
-        V = B.CreatePtrToInt(V, intPtrTy(M));
-    if (V->getType()->isHalfTy() || V->getType()->isBFloatTy())
-        V = B.CreateBitCast(V, B.getInt16Ty());
-    else if (V->getType()->isFloatTy())
-        V = B.CreateBitCast(V, B.getInt32Ty());
-    else if (V->getType()->isDoubleTy())
-        V = B.CreateBitCast(V, I64);
+        return B.CreateFreeze(V);
+    if (V->getType()->isPointerTy()) {
+        if (!ir::isSafePtrToInt(V, M.getDataLayout()))
+            return nullptr;
+        V = B.CreatePtrToInt(B.CreateFreeze(V), intPtrTy(M));
+    } else if (V->getType()->isHalfTy() || V->getType()->isBFloatTy()) {
+        V = B.CreateBitCast(B.CreateFreeze(V), B.getInt16Ty());
+    } else if (V->getType()->isFloatTy()) {
+        V = B.CreateBitCast(B.CreateFreeze(V), B.getInt32Ty());
+    } else if (V->getType()->isDoubleTy()) {
+        V = B.CreateBitCast(B.CreateFreeze(V), I64);
+    }
 
     auto *IT = dyn_cast<IntegerType>(V->getType());
     if (!IT)
         return nullptr;
+    if (!isa<FreezeInst>(V))
+        V = B.CreateFreeze(V);
     if (IT->getBitWidth() < 64)
         return B.CreateZExt(V, I64);
     if (IT->getBitWidth() > 64)

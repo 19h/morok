@@ -6,6 +6,9 @@
 
 #include "morok/ir/InstUtil.hpp"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
@@ -40,6 +43,40 @@ bool usesFuncletEH(const Function &F) {
     if (!F.hasPersonalityFn())
         return false;
     return isFuncletEHPersonality(classifyEHPersonality(F.getPersonalityFn()));
+}
+
+void deduplicateSuccessorPhis(Instruction &oldTerm) {
+    BasicBlock *pred = oldTerm.getParent();
+    if (!pred)
+        return;
+    DenseMap<BasicBlock *, unsigned> counts;
+    for (BasicBlock *succ : llvm::successors(&oldTerm))
+        ++counts[succ];
+    for (auto &[succ, count] : counts) {
+        if (count <= 1)
+            continue;
+        for (PHINode &pn : succ->phis()) {
+            for (unsigned k = 1; k < count; ++k) {
+                int idx = pn.getBasicBlockIndex(pred);
+                if (idx >= 0)
+                    pn.removeIncomingValue(static_cast<unsigned>(idx),
+                                           /*DeletePHIIfEmpty=*/false);
+            }
+        }
+    }
+}
+
+bool isSafePtrToInt(const Value *V, const DataLayout &DL) {
+    if (!V)
+        return false;
+    auto *PT = dyn_cast<PointerType>(V->getType());
+    if (!PT)
+        return false;
+    if (V->isSwiftError())
+        return false;
+    if (DL.isNonIntegralAddressSpace(PT->getAddressSpace()))
+        return false;
+    return true;
 }
 
 } // namespace morok::ir

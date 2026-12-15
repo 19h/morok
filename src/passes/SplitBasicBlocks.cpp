@@ -11,6 +11,8 @@
 
 #include "morok/passes/SplitBasicBlocks.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -38,7 +40,8 @@ constexpr unsigned kDecoySlotCount = 3;
 
 bool splitBlocksFunction(Function &F, const SplitParams &params,
                          ir::IRRandom &rng) {
-    if (params.splits == 0)
+    if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked) ||
+        params.splits == 0)
         return false;
 
     // Snapshot the original blocks; we only split each once into `splits`
@@ -90,26 +93,51 @@ bool splitBlocksFunction(Function &F, const SplitParams &params,
             // first non-PHI instruction and the terminator (so both halves are
             // non-empty and the head keeps at least one real instruction).
             BasicBlock::iterator firstNonPhi = cur->getFirstNonPHIIt();
-            if (firstNonPhi == cur->end())
+            if (cur == &F.getEntryBlock()) {
+                while (firstNonPhi != cur->end() &&
+                       isa<AllocaInst>(*firstNonPhi))
+                    ++firstNonPhi;
+            }
+            if (firstNonPhi == cur->end() || firstNonPhi->isTerminator())
                 break;
-            // Count candidate cut points without materializing them, then walk
-            // back to the selected one.  The rng draw and the chosen iterator
-            // are identical to collecting into a vector first.
+            auto isSafeCut = [](const Instruction &I) {
+                if (I.isTerminator())
+                    return false;
+                if (isa<BitCastInst>(&I)) {
+                    if (const auto *prev =
+                            dyn_cast_or_null<CallInst>(I.getPrevNode()))
+                        if (prev->isMustTailCall())
+                            return false;
+                }
+                return true;
+            };
             std::uint32_t count = 0;
             for (BasicBlock::iterator it = std::next(firstNonPhi);
                  it != cur->end() && !it->isTerminator(); ++it)
-                ++count;
+                if (isSafeCut(*it))
+                    ++count;
             if (count == 0)
                 break;
 
             std::uint32_t pick = rng.range(count);
             BasicBlock::iterator cut = std::next(firstNonPhi);
-            for (std::uint32_t k = 0; k < pick; ++k)
+            while (cut != cur->end() && !cut->isTerminator()) {
+                if (isSafeCut(*cut)) {
+                    if (pick == 0)
+                        break;
+                    --pick;
+                }
                 ++cut;
+            }
+            if (cut == cur->end() || cut->isTerminator())
+                break;
             BasicBlock *tail = SplitBlock(cur, cut);
             changed = true;
-            ensureDecoySlots();
-            confuseAt(tail);
+            if (auto *ret = dyn_cast<ReturnInst>(tail->getTerminator());
+                !ret || !ir::isMustTailReturn(*ret)) {
+                ensureDecoySlots();
+                confuseAt(tail);
+            }
             cur = tail; // keep splitting the remaining tail
         }
     }

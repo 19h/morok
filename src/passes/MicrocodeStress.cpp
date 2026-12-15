@@ -13,6 +13,8 @@
 
 #include "morok/passes/MicrocodeStress.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
@@ -186,17 +188,22 @@ std::vector<Value *> collectTerms(Function &F, BasicBlock &Head,
     return Terms;
 }
 
-Value *asI64(Builder &B, Value *V) {
+Value *asI64(Builder &B, Value *V, const DataLayout &DL) {
     auto *I64 = B.getInt64Ty();
     if (V->getType() == I64)
-        return V;
-    if (V->getType()->isPointerTy())
-        return B.CreatePtrToInt(V, I64, "morok.micro.term.ptr");
+        return B.CreateFreeze(V, "morok.micro.term.freeze");
+    if (V->getType()->isPointerTy()) {
+        if (!ir::isSafePtrToInt(V, DL))
+            return nullptr;
+        Value *Frozen = B.CreateFreeze(V, "morok.micro.term.freeze");
+        return B.CreatePtrToInt(Frozen, I64, "morok.micro.term.ptr");
+    }
     if (isSupportedScalarFp(V->getType())) {
         auto *CarrierTy = integerCarrierForFp(V->getType());
         if (!CarrierTy)
             return nullptr;
-        Value *Bits = B.CreateBitCast(V, CarrierTy, "morok.micro.term.fp");
+        Value *Frozen = B.CreateFreeze(V, "morok.micro.term.freeze");
+        Value *Bits = B.CreateBitCast(Frozen, CarrierTy, "morok.micro.term.fp");
         if (CarrierTy->getBitWidth() < 64)
             return B.CreateZExt(Bits, I64, "morok.micro.term.zext");
         return Bits;
@@ -204,22 +211,24 @@ Value *asI64(Builder &B, Value *V) {
     auto *IT = dyn_cast<IntegerType>(V->getType());
     if (!IT)
         return nullptr;
+    Value *Frozen = B.CreateFreeze(V, "morok.micro.term.freeze");
     if (IT->getBitWidth() < 64)
-        return B.CreateZExt(V, I64, "morok.micro.term.zext");
-    return B.CreateTrunc(V, I64, "morok.micro.term.trunc");
+        return B.CreateZExt(Frozen, I64, "morok.micro.term.zext");
+    return B.CreateTrunc(Frozen, I64, "morok.micro.term.trunc");
 }
 
 Value *buildIndex(Builder &B, GlobalVariable *Seed,
                   ArrayRef<Value *> Terms, std::uint32_t Entries,
                   ir::IRRandom &rng) {
     auto *I64 = B.getInt64Ty();
+    const DataLayout &DL = Seed->getParent()->getDataLayout();
     auto *Loaded = B.CreateLoad(I64, Seed, "morok.micro.seed.load");
     Loaded->setVolatile(true);
     Loaded->setAlignment(Align(8));
     Value *Mix = B.CreateXor(Loaded, ConstantInt::get(I64, rng.next()),
                              "morok.micro.mix");
     for (Value *Term : Terms) {
-        Value *T = asI64(B, Term);
+        Value *T = asI64(B, Term, DL);
         if (!T)
             continue;
         Mix = B.CreateXor(Mix, T, "morok.micro.mix.term");
@@ -490,8 +499,12 @@ bool microcodeStressFunction(Function &F, const MicrocodeStressParams &params,
     // user functions (cf_switch_sparse::mixed_density in the portable sweep).
     // Do not emit a transform the target backend cannot reliably lower.
     if (F.isDeclaration() || isGeneratedFunction(F) || isLinuxX86_64Target(F) ||
+        F.hasFnAttribute(Attribute::Naked) || ir::usesFuncletEH(F) ||
         params.probability == 0 || params.max_sites == 0 ||
         params.table_entries == 0 || params.decoy_blocks == 0)
+        return false;
+    if (F.getParent() &&
+        F.getParent()->getDataLayout().getProgramAddressSpace() != 0)
         return false;
 
     std::vector<BasicBlock *> Blocks;

@@ -14,6 +14,8 @@
 
 #include "morok/passes/BogusControlFlow.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -74,6 +76,8 @@ bool bogusControlFlowFunction(Function &F, const BcfParams &params,
                               ir::IRRandom &rng) {
     const std::uint32_t iterations = std::clamp<std::uint32_t>(
         params.iterations ? params.iterations : 1, 1, kMaxBcfIterations);
+    if (F.isDeclaration() || F.hasFnAttribute(Attribute::Naked))
+        return false;
     Module &M = *F.getParent();
     auto *i32 = Type::getInt32Ty(F.getContext());
     bool changed = false;
@@ -95,8 +99,21 @@ bool bogusControlFlowFunction(Function &F, const BcfParams &params,
                 continue;
 
             BasicBlock::iterator splitPt = head->getFirstNonPHIIt();
+            if (head == &F.getEntryBlock()) {
+                while (splitPt != head->end() && isa<AllocaInst>(*splitPt))
+                    ++splitPt;
+            }
             if (splitPt == head->end() || splitPt->isTerminator())
                 continue; // nothing meaningful to guard
+            if (const auto *ci = dyn_cast<CallInst>(&*splitPt))
+                if (ci->isMustTailCall())
+                    continue;
+            if (isa<BitCastInst>(&*splitPt)) {
+                if (const auto *prev =
+                        dyn_cast_or_null<CallInst>(splitPt->getPrevNode()))
+                    if (prev->isMustTailCall())
+                        continue;
+            }
 
             // head = [PHIs] + (unconditional br to body); body = the rest.
             BasicBlock *body = SplitBlock(head, splitPt);

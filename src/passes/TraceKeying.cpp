@@ -16,6 +16,8 @@
 
 #include "morok/ir/InstUtil.hpp"
 
+#include "morok/ir/InstUtil.hpp"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -202,7 +204,9 @@ Value *traceValueBits(IRBuilder<NoFolder> &B, Value *V) {
         return B.CreateZExtOrTrunc(Frozen, I64, "morok.trace.value.bits");
     }
     if (Ty->isPointerTy()) {
-        if (isSwiftErrorValue(V))
+        const DataLayout &DL =
+            B.GetInsertBlock()->getModule()->getDataLayout();
+        if (isSwiftErrorValue(V) || !ir::isSafePtrToInt(V, DL))
             return nullptr;
         Value *Frozen = B.CreateFreeze(V, "morok.trace.value.freeze");
         return B.CreatePtrToInt(Frozen, I64, "morok.trace.value.bits");

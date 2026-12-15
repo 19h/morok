@@ -66,7 +66,16 @@ bool eligibleInstruction(const Instruction &I, const TypePunParams &params) {
     if (I.isTerminator() || isa<AllocaInst>(I) || isa<LandingPadInst>(I) ||
         isa<IntrinsicInst>(I))
         return false;
-    if (isa<PHINode>(I) && I.getParent()->isEHPad())
+    if (const auto *CI = dyn_cast<CallInst>(&I))
+        if (CI->isMustTailCall())
+            return false;
+    if (isa<BitCastInst>(I)) {
+        if (const auto *Prev = dyn_cast_or_null<CallInst>(I.getPrevNode()))
+            if (Prev->isMustTailCall())
+                return false;
+    }
+    if (isa<PHINode>(I) &&
+        (I.getParent()->isEHPad() || I.getParent()->isLandingPad()))
         return false;
     if (isPassGenerated(&I))
         return false;

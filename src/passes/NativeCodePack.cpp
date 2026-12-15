@@ -72,8 +72,15 @@ bool hasUnsupportedAbi(const Function &F) {
         F.hasFnAttribute("interrupt") || F.hasFnAttribute("presplitcoroutine"))
         return true;
     for (const Argument &A : F.args())
-        if (A.getType()->isTokenTy() || A.hasAttribute(Attribute::SwiftError))
+        if (A.getType()->isTokenTy() || A.hasAttribute(Attribute::SwiftError) ||
+            A.hasAttribute(Attribute::InAlloca) ||
+            A.hasAttribute(Attribute::Preallocated))
             return true;
+    for (const Instruction &I : instructions(F)) {
+        if (const auto *CI = dyn_cast<CallInst>(&I))
+            if (CI->isMustTailCall())
+                return true;
+    }
     return hasBlockAddressUse(F);
 }
 
@@ -220,10 +227,18 @@ bool wrapFunction(Module &M, Function &F, std::uint64_t Id) {
     SmallVector<Value *, 16> Args;
     for (Argument &A : Stub->args())
         Args.push_back(&A);
+    F.removeFnAttr(Attribute::AlwaysInline);
+    F.removeFnAttr(Attribute::Speculatable);
+    F.addFnAttr(Attribute::NoInline);
+    stripInvalidMemoryAttributes(F);
+
     IRBuilder<> B(Ready);
     CallInst *BodyCall = B.CreateCall(F.getFunctionType(), &F, Args);
     BodyCall->setCallingConv(F.getCallingConv());
     BodyCall->setAttributes(F.getAttributes());
+    BodyCall->removeFnAttr(Attribute::NoInline);
+    BodyCall->removeFnAttr(Attribute::Speculatable);
+    BodyCall->removeFnAttr(Attribute::AlwaysInline);
     BodyCall->setTailCallKind(CallInst::TCK_Tail);
     if (F.doesNotReturn())
         B.CreateUnreachable();
@@ -239,9 +254,6 @@ bool wrapFunction(Module &M, Function &F, std::uint64_t Id) {
     F.setUnnamedAddr(GlobalValue::UnnamedAddr::None);
     F.setComdat(nullptr);
     F.setSection(kBodySection);
-    F.removeFnAttr(Attribute::AlwaysInline);
-    F.addFnAttr(Attribute::NoInline);
-    stripInvalidMemoryAttributes(F);
     return true;
 }
 

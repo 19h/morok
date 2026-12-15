@@ -12,8 +12,11 @@
 #define MOROK_IR_INST_UTIL_HPP
 
 namespace llvm {
+class DataLayout;
 class Function;
+class Instruction;
 class ReturnInst;
+class Value;
 } // namespace llvm
 
 namespace morok::ir {
@@ -34,6 +37,16 @@ bool isMustTailReturn(const llvm::ReturnInst &RI);
 /// functions.  Always false on Itanium (macOS/Linux) and EH-free functions, so
 /// it is a no-op on those targets.
 bool usesFuncletEH(const llvm::Function &F);
+
+/// Remove duplicate incoming entries in successor PHINodes for `oldTerm`'s
+/// parent block so that `oldTerm` (e.g. a SwitchInst or degenerate CondBrInst
+/// with repeated targets) can be replaced by a terminator with one edge per
+/// unique successor (such as an IndirectBrInst).
+void deduplicateSuccessorPhis(llvm::Instruction &oldTerm);
+
+/// True if `V` is a pointer value that can legally be converted via `ptrtoint`
+/// (not a `swifterror` value and not in a non-integral address space).
+bool isSafePtrToInt(const llvm::Value *V, const llvm::DataLayout &DL);
 
 } // namespace morok::ir
 

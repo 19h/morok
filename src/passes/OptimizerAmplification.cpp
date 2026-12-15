@@ -40,6 +40,9 @@ bool eligible(BinaryOperator *BO) {
         return false;
     if (BO->getName().starts_with("morok.optamp"))
         return false;
+    if (isa<UndefValue>(BO->getOperand(0)) ||
+        isa<UndefValue>(BO->getOperand(1)))
+        return false;
     // Poison-generating flags (nsw/nuw, `or disjoint`, …) are accepted: amplify
     // replaces the op with a select over a flag-free base and flag-free
     // equivalent forms (see amplify()), a sound refinement of the flagged op —
@@ -65,6 +68,9 @@ bool eligible(ICmpInst *CI) {
     if (CI->getOperand(1)->getType() != Ty)
         return false;
     if (CI->getName().starts_with("morok.optamp"))
+        return false;
+    if (isa<UndefValue>(CI->getOperand(0)) ||
+        isa<UndefValue>(CI->getOperand(1)))
         return false;
     switch (CI->getPredicate()) {
     case CmpInst::ICMP_EQ:
@@ -93,6 +99,9 @@ bool eligible(FCmpInst *FI) {
     if (!supportedFloatType(Ty) || FI->getOperand(1)->getType() != Ty)
         return false;
     if (FI->getName().starts_with("morok.optamp"))
+        return false;
+    if (isa<UndefValue>(FI->getOperand(0)) ||
+        isa<UndefValue>(FI->getOperand(1)))
         return false;
     if (FI->getFastMathFlags().any())
         return false;

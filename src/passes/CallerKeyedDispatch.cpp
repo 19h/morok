@@ -166,7 +166,9 @@ bool eligible(CallInst &CI) {
     Function *Callee = CI.getCalledFunction();
     if (!Callee || Callee->isIntrinsic() || Callee->isDeclaration())
         return false;
-    if (Callee->isVarArg())
+    if (CI.getFunctionType() != Callee->getFunctionType())
+        return false;
+    if (Callee->isVarArg() || Callee->hasFnAttribute(Attribute::Naked))
         return false;
     if (Callee->getName().starts_with("morok."))
         return false;
@@ -187,7 +189,8 @@ bool eligible(CallInst &CI) {
         !carrierSafeCC(Callee->getCallingConv()))
         return false;
     Function *Caller = CI.getFunction();
-    if (!Caller || Caller->isDeclaration() || Caller->hasPersonalityFn())
+    if (!Caller || Caller->isDeclaration() || Caller->hasPersonalityFn() ||
+        Caller->hasFnAttribute(Attribute::Naked))
         return false;
     if (Caller->getName().starts_with("morok."))
         return false;
@@ -648,8 +651,9 @@ void rewriteSite(Module &M, const Site &S, Arch A,
     for (Use &Arg : Old->args())
         Args.push_back(Arg.get());
 
-    CallInst *New = SideB.CreateCall(S.callee->getFunctionType(), Dispatcher,
-                                     Args, "morok.ckd.call");
+    CallInst *New = SideB.CreateCall(
+        Old->getFunctionType(), Dispatcher, Args,
+        Old->getType()->isVoidTy() ? "" : "morok.ckd.call");
     New->setCallingConv(Old->getCallingConv());
     New->setAttributes(Old->getAttributes());
     New->setDebugLoc(Old->getDebugLoc());

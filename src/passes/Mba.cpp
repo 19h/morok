@@ -47,6 +47,8 @@ Value *emitMba(BinaryOperator *bo, const MbaParams &params, ir::IRRandom &rng) {
     Builder B(bo);
     Value *a = bo->getOperand(0);
     Value *b = bo->getOperand(1);
+    if (isa<UndefValue>(a) || isa<UndefValue>(b))
+        return nullptr;
     auto *ty = cast<IntegerType>(bo->getType());
     const unsigned width = ty->getBitWidth();
 
