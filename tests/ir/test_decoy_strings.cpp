@@ -7,12 +7,16 @@
 #include "morok/core/Xoshiro256.hpp"
 #include "morok/ir/IRRandom.hpp"
 #include "morok/passes/DecoyStrings.hpp"
+#include "morok/passes/StringEncryption.hpp"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdint>
@@ -225,9 +229,10 @@ TEST_CASE("decoyStringsModule skips optnone-only modules") {
 }
 
 TEST_CASE("decoyStringsModule is deterministic for identical seed and input") {
-    LLVMContext ctx;
-    auto M1 = parse(ctx, kModuleTriple);
-    auto M2 = parse(ctx, kModuleTriple);
+    LLVMContext ctx1;
+    LLVMContext ctx2;
+    auto M1 = parse(ctx1, kModuleTriple);
+    auto M2 = parse(ctx2, kModuleTriple);
 
     // Use freshly seeded, independent engines so the streams are genuinely
     // identical (the shared makeRng engine keeps advancing across tests).
@@ -254,4 +259,154 @@ TEST_CASE("decoyStringsModule is deterministic for identical seed and input") {
 
     CHECK_FALSE(verifyModule(*M1));
     CHECK_FALSE(verifyModule(*M2));
+}
+
+TEST_CASE("decoyStringsModule default Mixed mode mixes plaintext and lightweight bait skipped by StringEncryption") {
+    LLVMContext ctx;
+    auto M = parse(ctx, R"ir(
+target triple = "x86_64-unknown-linux-gnu"
+
+@.real.secret = private unnamed_addr constant [17 x i8] c"REAL_SECRET_VAL!\00"
+declare i32 @puts(ptr)
+
+define i32 @main(i32 %x) {
+entry:
+  %r = call i32 @puts(ptr @.real.secret)
+  %y = add i32 %x, %r
+  ret i32 %y
+}
+)ir");
+
+    auto dEng = morok::core::Xoshiro256pp::fromSeed(0xD0C9);
+    morok::ir::IRRandom dRng(dEng);
+    REQUIRE(morok::passes::decoyStringsModule(*M, dRng));
+    CHECK_FALSE(verifyModule(*M));
+
+    const std::size_t plainCount = countGlobals(*M, "morok.decoy.str.plain.");
+    const std::size_t lightCount = countGlobals(*M, "morok.decoy.str.light.");
+    const std::size_t keyCount = countGlobals(*M, "morok.decoy.key.");
+    CHECK(plainCount >= 1u);
+    CHECK(lightCount >= 1u);
+    CHECK(keyCount == lightCount);
+    CHECK(M->getNamedGlobal("morok.decoy.str.plain.0") != nullptr);
+
+    // Capture the line-0 plaintext banner before StringEncryption runs.
+    auto *BannerGV = M->getNamedGlobal("morok.decoy.str.plain.0");
+    REQUIRE(BannerGV != nullptr);
+    auto *BannerCDA = cast<ConstantDataArray>(BannerGV->getInitializer());
+    const std::string BannerPrefix =
+        BannerCDA->getAsCString().substr(0, 10).str();
+
+    // Every lightweight site helper has a clean decode loop with ZERO inline
+    // asm barriers and ZERO calls to morok.str.seed.
+    for (Function &F : *M) {
+        if (!F.getName().starts_with("morok.decoy.site."))
+            continue;
+        for (Instruction &I : instructions(F)) {
+            if (auto *CB = dyn_cast<CallBase>(&I)) {
+                CHECK_FALSE(CB->isInlineAsm());
+                if (Function *Callee = CB->getCalledFunction())
+                    CHECK_FALSE(Callee->getName().starts_with("morok.str."));
+            }
+        }
+    }
+
+    // Run full StringEncryption: real user secret must be encrypted, while
+    // plain decoys stay readable and light decoys are NOT wrapped in
+    // morok.strsite / morok.str.stack.buf.
+    auto sEng = morok::core::Xoshiro256pp::fromSeed(0x5712);
+    morok::ir::IRRandom sRng(sEng);
+    REQUIRE(morok::passes::stringEncryptModule(
+        *M, morok::passes::StrEncParams{}, sRng));
+    CHECK_FALSE(verifyModule(*M));
+
+    // Real user secret is gone in plaintext, banner decoy remains readable.
+    std::string irText;
+    raw_string_ostream os(irText);
+    M->print(os, nullptr);
+    os.flush();
+    CHECK(irText.find("REAL_SECRET_VAL!") == std::string::npos);
+    CHECK(irText.find(BannerPrefix) != std::string::npos);
+
+    // No decoy site helper received heavy StringEncryption stack buffers.
+    for (Function &F : *M) {
+        if (!F.getName().starts_with("morok.decoy.site."))
+            continue;
+        for (Instruction &I : instructions(F)) {
+            CHECK_FALSE(I.getName().starts_with("morok.str.stack.buf"));
+        }
+    }
+}
+
+TEST_CASE("decoyStringsModule Light and Plain modes preserve semantics through -O2") {
+    // Light mode: every line encoded; ciphertext survives -O2 (not folded back
+    // to plaintext in .rodata).
+    {
+        LLVMContext ctx;
+        auto M = parse(ctx, kModuleTriple);
+        auto eng = morok::core::Xoshiro256pp::fromSeed(0x11647);
+        morok::ir::IRRandom rng(eng);
+        morok::passes::DecoyStringsParams p;
+        p.mode = morok::passes::DecoyStringsMode::Light;
+        REQUIRE(morok::passes::decoyStringsModule(*M, p, rng));
+        CHECK(countGlobals(*M, "morok.decoy.str.plain.") == 0u);
+        CHECK(countGlobals(*M, "morok.decoy.str.light.") >= 6u);
+        CHECK(countGlobals(*M, "morok.decoy.key.") ==
+              countGlobals(*M, "morok.decoy.str.light."));
+        CHECK_FALSE(verifyModule(*M));
+
+        LoopAnalysisManager LAM;
+        FunctionAnalysisManager FAM;
+        CGSCCAnalysisManager CGAM;
+        ModuleAnalysisManager MAM;
+        PassBuilder PB(ctx);
+        PB.registerModuleAnalyses(MAM);
+        PB.registerCGSCCAnalyses(CGAM);
+        PB.registerFunctionAnalyses(FAM);
+        PB.registerLoopAnalyses(LAM);
+        PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+        PB.buildPerModuleDefaultPipeline(OptimizationLevel::O2).run(*M, MAM);
+        CHECK_FALSE(verifyModule(*M));
+        CHECK(countGlobals(*M, "morok.decoy.str.light.") >= 6u);
+    }
+
+    // Plain mode: every line stays readable plaintext and is untouched by
+    // StringEncryption.
+    {
+        LLVMContext ctx;
+        auto M = parse(ctx, kModuleTriple);
+        auto eng = morok::core::Xoshiro256pp::fromSeed(0x91A14);
+        morok::ir::IRRandom rng(eng);
+        morok::passes::DecoyStringsParams p;
+        p.mode = morok::passes::DecoyStringsMode::Plain;
+        REQUIRE(morok::passes::decoyStringsModule(*M, p, rng));
+        CHECK(countGlobals(*M, "morok.decoy.str.plain.") >= 6u);
+        CHECK(countGlobals(*M, "morok.decoy.str.light.") == 0u);
+        CHECK(countGlobals(*M, "morok.decoy.key.") == 0u);
+
+        // All procedural fields must be instantiated, including the richer
+        // program/case vocabulary used by the expanded themes.
+        const char *const placeholders[] = {
+            "__TARGET_TRIPLE__", "__VER__",   "__REV__",  "__PORT__",
+            "__NODE__",          "__TAG__",   "__SYSTEM__", "__SITE__",
+            "__PROGRAM__",       "__MARKING__", "__FY__",  "__CASE__",
+            "__DOC__",
+        };
+        for (GlobalVariable &G : M->globals()) {
+            if (!G.getName().starts_with("morok.decoy.str.plain."))
+                continue;
+            auto *CDA = cast<ConstantDataArray>(G.getInitializer());
+            const std::string text = CDA->getAsCString().str();
+            for (const char *placeholder : placeholders) {
+                CAPTURE(placeholder);
+                CHECK(text.find(placeholder) == std::string::npos);
+            }
+        }
+
+        auto sEng = morok::core::Xoshiro256pp::fromSeed(0x5555);
+        morok::ir::IRRandom sRng(sEng);
+        CHECK_FALSE(morok::passes::stringEncryptModule(
+            *M, morok::passes::StrEncParams{}, sRng));
+        CHECK_FALSE(verifyModule(*M));
+    }
 }

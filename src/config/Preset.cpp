@@ -325,6 +325,7 @@ PassConfig makeLow() {
     c.scheduler_step_oracles.enabled = false;
     c.trap_oracles.enabled = false;
     c.decoy_strings.enabled = true;
+    c.decoy_strings.mode = "mixed";
     c.chameleon_abi.enabled = false;
     c.cps_tail_chain.enabled = false;
     c.rns_arithmetic.enabled = false;
@@ -592,6 +593,7 @@ PassConfig makeMid() {
     c.scheduler_step_oracles.enabled = false;
     c.trap_oracles.enabled = false;
     c.decoy_strings.enabled = true;
+    c.decoy_strings.mode = "mixed";
     c.chameleon_abi.enabled = false;
     c.cps_tail_chain.enabled = false;
     c.rns_arithmetic.enabled = false;
@@ -873,6 +875,7 @@ PassConfig makeHigh() {
     c.scheduler_step_oracles.enabled = false;
     c.trap_oracles.enabled = false;
     c.decoy_strings.enabled = true;
+    c.decoy_strings.mode = "mixed";
 
     c.chameleon_abi.enabled = true;
     c.chameleon_abi.probability = 70;
@@ -1206,6 +1209,7 @@ PassConfig makeMax() {
     c.nanomites.probability = 100;
     c.nanomites.max_sites = 16;
     c.decoy_strings.enabled = true;
+    c.decoy_strings.mode = "mixed";
 
     c.chameleon_abi.enabled = true;
     c.chameleon_abi.probability = 100;

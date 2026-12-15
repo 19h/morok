@@ -59,13 +59,15 @@ TEST_CASE("unsigned TOML integers reject negative and overflowing values") {
     CHECK_FALSE(r.config.passes.external_op.decoy_stores.has_value());
 }
 
-TEST_CASE("decoy_strings toggle is parsed") {
+TEST_CASE("decoy_strings toggle and mode are parsed") {
     const auto r = loadFromString(R"(
     [passes.decoy_strings]
     enabled = true
+    mode = "light"
   )");
     REQUIRE(r.ok);
     CHECK(r.config.passes.decoy_strings.enabled == true);
+    CHECK(r.config.passes.decoy_strings.mode == std::string("light"));
 }
 
 TEST_CASE("vtable_integrity toggle is parsed") {

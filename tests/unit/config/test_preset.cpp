@@ -521,6 +521,7 @@ TEST_CASE("max preset enables every pass at full intensity") {
     CHECK(c.microarchitectural_canaries.enabled == true);
     CHECK(c.nanomites.enabled == true);
     CHECK(c.decoy_strings.enabled == true);
+    CHECK(c.decoy_strings.mode == std::string("mixed"));
     CHECK(c.chameleon_abi.enabled == true);
     CHECK(c.chameleon_abi.probability == 100u);
     CHECK(c.chameleon_abi.wrap_public == true);

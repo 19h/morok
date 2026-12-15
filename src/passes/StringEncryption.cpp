@@ -109,10 +109,14 @@ bool eligible(const GlobalVariable &gv) {
     if (gv.getName().starts_with("llvm."))
         return false;
     // Most generated globals carry runtime metadata, not user-visible strings.
-    // Decoy string globals are intentionally routed through the same encryption
-    // path as real strings so static triage cannot bucket them as fake bait.
+    // Full-mode decoy globals (`morok.decoy.str.full.*` or legacy untagged
+    // `morok.decoy.str.*`) route through full encryption, while `plain` and
+    // `light` decoy tiers intentionally bypass full encryption so they remain
+    // reachable as lower-friction honeypot bait.
     if (gv.getName().starts_with("morok.") &&
-        !gv.getName().starts_with("morok.decoy.str."))
+        (!gv.getName().starts_with("morok.decoy.str.") ||
+         gv.getName().starts_with("morok.decoy.str.plain.") ||
+         gv.getName().starts_with("morok.decoy.str.light.")))
         return false;
     // Ordinary custom-section user strings are still encrypted, but sections
     // with loader/runtime/read-only semantics are left untouched.

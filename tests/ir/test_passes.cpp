@@ -17011,10 +17011,12 @@ entry:
 
     auto decoyEngine = morok::core::Xoshiro256pp::fromSeed(0xDEC0);
     morok::ir::IRRandom decoyRng(decoyEngine);
-    CHECK(morok::passes::decoyStringsModule(*M, decoyRng));
+    morok::passes::DecoyStringsParams fullDecoyParams;
+    fullDecoyParams.mode = morok::passes::DecoyStringsMode::Full;
+    CHECK(morok::passes::decoyStringsModule(*M, fullDecoyParams, decoyRng));
     const std::size_t decoyGlobals = countGlobals(*M, "morok.decoy.str.");
     REQUIRE(decoyGlobals >= 6u);
-    GlobalVariable *FirstDecoy = M->getNamedGlobal("morok.decoy.str.0");
+    GlobalVariable *FirstDecoy = M->getNamedGlobal("morok.decoy.str.full.0");
     REQUIRE(FirstDecoy != nullptr);
     auto *FirstCDA = dyn_cast<ConstantDataArray>(FirstDecoy->getInitializer());
     REQUIRE(FirstCDA != nullptr);

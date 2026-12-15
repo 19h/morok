@@ -462,7 +462,7 @@ TEST_CASE("DecoyStrings, MisleadingMetadata, MicrocodeStress, and VTableIntegrit
             morok::ir::IRRandom rng(eng);
             CHECK(morok::passes::decoyStringsModule(*M, rng));
             CHECK_FALSE(verifyModule(*M));
-            if (auto *G = M->getNamedGlobal("morok.decoy.str.0")) {
+            if (auto *G = M->getNamedGlobal("morok.decoy.str.plain.0")) {
                 auto *CDA = cast<ConstantDataArray>(G->getInitializer());
                 decoyHeaders.insert(CDA->getAsCString().substr(0, 8).str());
             }
@@ -512,7 +512,7 @@ TEST_CASE("DecoyStrings, MisleadingMetadata, MicrocodeStress, and VTableIntegrit
         }
     }
 
-    CHECK(decoyHeaders.size() >= 4u);
+    CHECK(decoyHeaders.size() >= 8u);
     CHECK(mdCounts.size() >= 3u);
     CHECK(microAsms.size() == 16u);
     CHECK(vtiIRs.size() == 16u);

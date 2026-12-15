@@ -526,6 +526,7 @@ void merge(PassConfig &dst, const PassConfig &src) {
     mergeOpt(dst.microarchitectural_canaries.enabled,
              src.microarchitectural_canaries.enabled);
     mergeOpt(dst.decoy_strings.enabled, src.decoy_strings.enabled);
+    mergeOpt(dst.decoy_strings.mode, src.decoy_strings.mode);
     mergeOpt(dst.vtable_integrity.enabled, src.vtable_integrity.enabled);
     // FuncWrap
     mergeOpt(dst.func_wrap.enabled, src.func_wrap.enabled);

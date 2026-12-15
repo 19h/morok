@@ -552,6 +552,11 @@ void parseCayleyMesh(const toml::table &t, CayleyMeshConfig &c) {
     c.decoy_blocks = readU32(t["decoy_blocks"]);
 }
 
+void parseDecoyStrings(const toml::table &t, DecoyStringsConfig &c) {
+    c.enabled = readBool(t["enabled"]);
+    c.mode = readString(t["mode"]);
+}
+
 void parsePasses(const toml::table &p, PassConfig &pc) {
     if (auto *t = p["bcf"].as_table())
         parseBcf(*t, pc.bcf);
@@ -716,7 +721,7 @@ void parsePasses(const toml::table &p, PassConfig &pc) {
     if (auto *t = p["microarchitectural_canaries"].as_table())
         parseToggle(*t, pc.microarchitectural_canaries);
     if (auto *t = p["decoy_strings"].as_table())
-        parseToggle(*t, pc.decoy_strings);
+        parseDecoyStrings(*t, pc.decoy_strings);
     if (auto *t = p["vtable_integrity"].as_table())
         parseToggle(*t, pc.vtable_integrity);
     // Cross-pass top-level switch (#106), e.g. [passes] fail_closed_on_unsealed.

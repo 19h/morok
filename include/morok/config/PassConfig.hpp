@@ -525,6 +525,11 @@ struct CayleyMeshConfig {
     Opt<std::uint32_t> decoy_blocks;
 };
 
+struct DecoyStringsConfig {
+    Opt<bool> enabled;
+    Opt<std::string> mode; // "mixed" | "light" | "plain" | "full"
+};
+
 /// The full set of per-pass options.
 struct PassConfig {
     BcfConfig bcf;
@@ -601,7 +606,7 @@ struct PassConfig {
     ToggleConfig page_fault_oracles;
     ToggleConfig cache_timing_oracles;
     ToggleConfig microarchitectural_canaries;
-    ToggleConfig decoy_strings;
+    DecoyStringsConfig decoy_strings;
     ToggleConfig vtable_integrity;
     ChameleonAbiConfig chameleon_abi;
     CpsTailChainConfig cps_tail_chain;

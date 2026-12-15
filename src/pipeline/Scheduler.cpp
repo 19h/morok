@@ -801,9 +801,21 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
     if (config_.passes.microarchitectural_canaries.enabled.value_or(false))
         changed |= passes::microarchitecturalCanaryModule(M, rng);
 
-    // Honeypot: distribute plausible plaintext diagnostics across user code.
-    if (config_.passes.decoy_strings.enabled.value_or(false))
-        changed |= passes::decoyStringsModule(M, rng);
+    // Honeypot: distribute plausible tiered diagnostics across user code.
+    if (config_.passes.decoy_strings.enabled.value_or(false)) {
+        passes::DecoyStringsParams dp;
+        const std::string mode =
+            config_.passes.decoy_strings.mode.value_or("mixed");
+        if (mode == "light")
+            dp.mode = passes::DecoyStringsMode::Light;
+        else if (mode == "plain")
+            dp.mode = passes::DecoyStringsMode::Plain;
+        else if (mode == "full")
+            dp.mode = passes::DecoyStringsMode::Full;
+        else
+            dp.mode = passes::DecoyStringsMode::Mixed;
+        changed |= passes::decoyStringsModule(M, dp, rng);
+    }
 
     // Module-level string encryption runs before import rewriting, while the
     // original direct call sites still expose argument attributes/use shapes.
