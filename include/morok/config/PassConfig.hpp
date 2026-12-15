@@ -482,6 +482,49 @@ struct PlatformRuntimeConfig {
     Opt<bool> static_link_expected;
 };
 
+struct ChameleonAbiConfig {
+    Opt<bool> enabled;
+    Opt<std::uint32_t> probability;
+    Opt<std::uint32_t> max_functions;
+    Opt<std::uint32_t> max_decoy_args;
+    Opt<bool> wrap_public;
+    Opt<bool> shadow_return;
+    Opt<bool> vector_smuggle;
+    Opt<bool> register_carousel;
+};
+
+struct CpsTailChainConfig {
+    Opt<bool> enabled;
+    Opt<std::uint32_t> probability;
+    Opt<std::uint32_t> max_functions;
+    Opt<std::uint32_t> max_blocks;
+    Opt<bool> interleave_tables;
+};
+
+struct RnsArithmeticConfig {
+    Opt<bool> enabled;
+    Opt<std::uint32_t> probability;
+    Opt<std::uint32_t> max_ops;
+    Opt<bool> use_simd;
+    Opt<bool> affine_blinding;
+};
+
+struct AlgebraicEncodingConfig {
+    Opt<bool> enabled;
+    Opt<std::uint32_t> probability;
+    Opt<std::uint32_t> max_ops;
+    Opt<bool> encode_loops;
+    Opt<bool> matrix_conjugation;
+    Opt<bool> pap_encoding;
+};
+
+struct CayleyMeshConfig {
+    Opt<bool> enabled;
+    Opt<std::uint32_t> probability;
+    Opt<std::uint32_t> router_fanout;
+    Opt<std::uint32_t> decoy_blocks;
+};
+
 /// The full set of per-pass options.
 struct PassConfig {
     BcfConfig bcf;
@@ -560,6 +603,11 @@ struct PassConfig {
     ToggleConfig microarchitectural_canaries;
     ToggleConfig decoy_strings;
     ToggleConfig vtable_integrity;
+    ChameleonAbiConfig chameleon_abi;
+    CpsTailChainConfig cps_tail_chain;
+    RnsArithmeticConfig rns_arithmetic;
+    AlgebraicEncodingConfig algebraic_encoding;
+    CayleyMeshConfig cayley_mesh;
 
     struct FuncWrapConfig {
         Opt<bool> enabled;

@@ -418,6 +418,12 @@ TEST_CASE("high preset matches the documented table") {
     CHECK(c.platform_runtime.minimize_imports == true);
     CHECK(c.platform_runtime.import_table_audit == false);
     CHECK(c.platform_runtime.static_link_expected == false);
+    CHECK(c.chameleon_abi.enabled == true);
+    CHECK(c.chameleon_abi.wrap_public == true);
+    CHECK(c.cps_tail_chain.enabled == true);
+    CHECK(c.rns_arithmetic.enabled == true);
+    CHECK(c.algebraic_encoding.enabled == true);
+    CHECK(c.cayley_mesh.enabled == true);
 }
 
 TEST_CASE("max preset enables every pass at full intensity") {
@@ -515,6 +521,13 @@ TEST_CASE("max preset enables every pass at full intensity") {
     CHECK(c.microarchitectural_canaries.enabled == true);
     CHECK(c.nanomites.enabled == true);
     CHECK(c.decoy_strings.enabled == true);
+    CHECK(c.chameleon_abi.enabled == true);
+    CHECK(c.chameleon_abi.probability == 100u);
+    CHECK(c.chameleon_abi.wrap_public == true);
+    CHECK(c.cps_tail_chain.enabled == true);
+    CHECK(c.rns_arithmetic.enabled == true);
+    CHECK(c.algebraic_encoding.enabled == true);
+    CHECK(c.cayley_mesh.enabled == true);
 
     // Probabilities are pinned at 100 and budgets exceed the high preset.
     CHECK(c.bcf.probability == 100u);

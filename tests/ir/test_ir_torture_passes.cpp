@@ -15,14 +15,18 @@
 #include "morok/ir/Reg2Mem.hpp"
 #include "morok/passes/AdversarialFunctionMerging.hpp"
 #include "morok/passes/AdversarialSelfTuning.hpp"
+#include "morok/passes/AlgebraicEncoding.hpp"
 #include "morok/passes/AliasOpaquePredicates.hpp"
 #include "morok/passes/AntiAnalysis.hpp"
 #include "morok/passes/ArithmeticTables.hpp"
 #include "morok/passes/BogusControlFlow.hpp"
 #include "morok/passes/CallerKeyedDispatch.hpp"
+#include "morok/passes/CayleyMesh.hpp"
+#include "morok/passes/ChameleonAbi.hpp"
 #include "morok/passes/ChaosStateMachine.hpp"
 #include "morok/passes/CoherentDecoys.hpp"
 #include "morok/passes/ConstantEncryption.hpp"
+#include "morok/passes/CpsTailChain.hpp"
 #include "morok/passes/DataEntangledFlattening.hpp"
 #include "morok/passes/DataFlowIntegrity.hpp"
 #include "morok/passes/DecoyStrings.hpp"
@@ -53,6 +57,7 @@
 #include "morok/passes/PhiTangling.hpp"
 #include "morok/passes/PointerLaundering.hpp"
 #include "morok/passes/ReturnlessDispatch.hpp"
+#include "morok/passes/RnsArithmetic.hpp"
 #include "morok/passes/SealedBlob.hpp"
 #include "morok/passes/SelfChecksumConstants.hpp"
 #include "morok/passes/ShamirShare.hpp"
@@ -285,6 +290,12 @@ TEST_CASE("torture: control-flow and flattening passes") {
                           p.probability = 100;
                           morok::passes::coherentDecoysFunction(F, p, rng);
                       });
+    sweepFunctionPass("CayleyMesh",
+                      [](Function &F, morok::ir::IRRandom &rng) {
+                          morok::passes::CayleyMeshParams p;
+                          p.probability = 100;
+                          morok::passes::cayleyMeshFunction(F, p, rng);
+                      });
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +320,20 @@ TEST_CASE("torture passes: arithmetic data vector and integrity") {
                           morok::passes::OptAmpParams p;
                           p.probability = 100;
                           morok::passes::optimizerAmplifyFunction(F, p, rng);
+                      });
+    sweepFunctionPass("RnsArithmetic",
+                      [](Function &F, morok::ir::IRRandom &rng) {
+                          morok::passes::RnsArithmeticParams p;
+                          p.probability = 100;
+                          p.max_ops = 8;
+                          morok::passes::rnsArithmeticFunction(F, p, rng);
+                      });
+    sweepFunctionPass("AlgebraicEncoding",
+                      [](Function &F, morok::ir::IRRandom &rng) {
+                          morok::passes::AlgebraicEncodingParams p;
+                          p.probability = 100;
+                          p.max_ops = 8;
+                          morok::passes::algebraicEncodingFunction(F, p, rng);
                       });
     sweepFunctionPass("ArithmeticTables",
                       [](Function &F, morok::ir::IRRandom &rng) {
@@ -533,5 +558,17 @@ TEST_CASE("torture passes: stack call module VM and anti-analysis") {
                         morok::passes::envBindingKdfModule(M, kp, rng);
                         morok::passes::TracerAttestationParams tp;
                         morok::passes::tracerAttestationModule(M, tp, rng);
+                    });
+    sweepModulePass("CpsTailChain",
+                    [](Module &M, morok::ir::IRRandom &rng) {
+                        morok::passes::CpsTailChainParams p;
+                        p.probability = 100;
+                        morok::passes::cpsTailChainModule(M, p, rng);
+                    });
+    sweepModulePass("ChameleonAbi",
+                    [](Module &M, morok::ir::IRRandom &rng) {
+                        morok::passes::ChameleonAbiParams p;
+                        p.probability = 100;
+                        morok::passes::chameleonAbiModule(M, p, rng);
                     });
 }

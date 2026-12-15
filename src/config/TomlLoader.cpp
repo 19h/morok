@@ -509,6 +509,49 @@ void parseAntiDebugging(const toml::table &t, AntiDebuggingConfig &c) {
     c.distribution_signed = readBool(t["distribution_signed"]);
 }
 
+void parseChameleonAbi(const toml::table &t, ChameleonAbiConfig &c) {
+    c.enabled = readBool(t["enabled"]);
+    c.probability = readU32(t["probability"]);
+    c.max_functions = readU32(t["max_functions"]);
+    c.max_decoy_args = readU32(t["max_decoy_args"]);
+    c.wrap_public = readBool(t["wrap_public"]);
+    c.shadow_return = readBool(t["shadow_return"]);
+    c.vector_smuggle = readBool(t["vector_smuggle"]);
+    c.register_carousel = readBool(t["register_carousel"]);
+}
+
+void parseCpsTailChain(const toml::table &t, CpsTailChainConfig &c) {
+    c.enabled = readBool(t["enabled"]);
+    c.probability = readU32(t["probability"]);
+    c.max_functions = readU32(t["max_functions"]);
+    c.max_blocks = readU32(t["max_blocks"]);
+    c.interleave_tables = readBool(t["interleave_tables"]);
+}
+
+void parseRnsArithmetic(const toml::table &t, RnsArithmeticConfig &c) {
+    c.enabled = readBool(t["enabled"]);
+    c.probability = readU32(t["probability"]);
+    c.max_ops = readU32(t["max_ops"]);
+    c.use_simd = readBool(t["use_simd"]);
+    c.affine_blinding = readBool(t["affine_blinding"]);
+}
+
+void parseAlgebraicEncoding(const toml::table &t, AlgebraicEncodingConfig &c) {
+    c.enabled = readBool(t["enabled"]);
+    c.probability = readU32(t["probability"]);
+    c.max_ops = readU32(t["max_ops"]);
+    c.encode_loops = readBool(t["encode_loops"]);
+    c.matrix_conjugation = readBool(t["matrix_conjugation"]);
+    c.pap_encoding = readBool(t["pap_encoding"]);
+}
+
+void parseCayleyMesh(const toml::table &t, CayleyMeshConfig &c) {
+    c.enabled = readBool(t["enabled"]);
+    c.probability = readU32(t["probability"]);
+    c.router_fanout = readU32(t["router_fanout"]);
+    c.decoy_blocks = readU32(t["decoy_blocks"]);
+}
+
 void parsePasses(const toml::table &p, PassConfig &pc) {
     if (auto *t = p["bcf"].as_table())
         parseBcf(*t, pc.bcf);
@@ -604,6 +647,16 @@ void parsePasses(const toml::table &p, PassConfig &pc) {
         parseNanomites(*t, pc.nanomites);
     if (auto *t = p["mirage"].as_table())
         parseMirage(*t, pc.mirage);
+    if (auto *t = p["chameleon_abi"].as_table())
+        parseChameleonAbi(*t, pc.chameleon_abi);
+    if (auto *t = p["cps_tail_chain"].as_table())
+        parseCpsTailChain(*t, pc.cps_tail_chain);
+    if (auto *t = p["rns_arithmetic"].as_table())
+        parseRnsArithmetic(*t, pc.rns_arithmetic);
+    if (auto *t = p["algebraic_encoding"].as_table())
+        parseAlgebraicEncoding(*t, pc.algebraic_encoding);
+    if (auto *t = p["cayley_mesh"].as_table())
+        parseCayleyMesh(*t, pc.cayley_mesh);
     if (auto *t = p["string_encryption"].as_table())
         parseStrEnc(*t, pc.str_enc);
     if (auto *t = p["constant_encryption"].as_table())

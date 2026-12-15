@@ -12,11 +12,13 @@
 
 #include "morok/core/Xoshiro256.hpp"
 #include "morok/ir/IRRandom.hpp"
+#include "morok/passes/AlgebraicEncoding.hpp"
 #include "morok/passes/FaultPagedPayload.hpp"
 #include "morok/passes/HashGatedSelfDecrypt.hpp"
 #include "morok/passes/Mba.hpp"
 #include "morok/passes/OptimizerAmplification.hpp"
 #include "morok/passes/PointerLaundering.hpp"
+#include "morok/passes/RnsArithmetic.hpp"
 #include "morok/passes/StringEncryption.hpp"
 #include "morok/passes/Substitution.hpp"
 #include "morok/passes/VTableIntegrity.hpp"
@@ -172,6 +174,16 @@ entry:
             morok::passes::OptAmpParams op;
             op.probability = 100;
             morok::passes::optimizerAmplifyFunction(*ObfF, op, rng);
+
+            morok::passes::RnsArithmeticParams rp;
+            rp.probability = 100;
+            rp.max_ops = 4;
+            morok::passes::rnsArithmeticFunction(*ObfF, rp, rng);
+
+            morok::passes::AlgebraicEncodingParams ap;
+            ap.probability = 100;
+            ap.max_ops = 4;
+            morok::passes::algebraicEncodingFunction(*ObfF, ap, rng);
 
             TortureCheckOpts opts;
             opts.checkNoNewPoison = true;

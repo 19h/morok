@@ -359,6 +359,49 @@ void merge(PassConfig &dst, const PassConfig &src) {
              src.microcode_stress.table_entries);
     mergeOpt(dst.microcode_stress.decoy_blocks,
              src.microcode_stress.decoy_blocks);
+    // Chameleon ABI scrambling
+    mergeOpt(dst.chameleon_abi.enabled, src.chameleon_abi.enabled);
+    mergeOpt(dst.chameleon_abi.probability, src.chameleon_abi.probability);
+    mergeOpt(dst.chameleon_abi.max_functions, src.chameleon_abi.max_functions);
+    mergeOpt(dst.chameleon_abi.max_decoy_args,
+             src.chameleon_abi.max_decoy_args);
+    mergeOpt(dst.chameleon_abi.wrap_public, src.chameleon_abi.wrap_public);
+    mergeOpt(dst.chameleon_abi.shadow_return, src.chameleon_abi.shadow_return);
+    mergeOpt(dst.chameleon_abi.vector_smuggle,
+             src.chameleon_abi.vector_smuggle);
+    mergeOpt(dst.chameleon_abi.register_carousel,
+             src.chameleon_abi.register_carousel);
+    // CPS tail-call CFG shattering
+    mergeOpt(dst.cps_tail_chain.enabled, src.cps_tail_chain.enabled);
+    mergeOpt(dst.cps_tail_chain.probability, src.cps_tail_chain.probability);
+    mergeOpt(dst.cps_tail_chain.max_functions,
+             src.cps_tail_chain.max_functions);
+    mergeOpt(dst.cps_tail_chain.max_blocks, src.cps_tail_chain.max_blocks);
+    mergeOpt(dst.cps_tail_chain.interleave_tables,
+             src.cps_tail_chain.interleave_tables);
+    // RNS/CRT SIMD arithmetic lifting
+    mergeOpt(dst.rns_arithmetic.enabled, src.rns_arithmetic.enabled);
+    mergeOpt(dst.rns_arithmetic.probability, src.rns_arithmetic.probability);
+    mergeOpt(dst.rns_arithmetic.max_ops, src.rns_arithmetic.max_ops);
+    mergeOpt(dst.rns_arithmetic.use_simd, src.rns_arithmetic.use_simd);
+    mergeOpt(dst.rns_arithmetic.affine_blinding,
+             src.rns_arithmetic.affine_blinding);
+    // Algebraic polynomial & matrix-ring encoding
+    mergeOpt(dst.algebraic_encoding.enabled, src.algebraic_encoding.enabled);
+    mergeOpt(dst.algebraic_encoding.probability,
+             src.algebraic_encoding.probability);
+    mergeOpt(dst.algebraic_encoding.max_ops, src.algebraic_encoding.max_ops);
+    mergeOpt(dst.algebraic_encoding.encode_loops,
+             src.algebraic_encoding.encode_loops);
+    mergeOpt(dst.algebraic_encoding.matrix_conjugation,
+             src.algebraic_encoding.matrix_conjugation);
+    mergeOpt(dst.algebraic_encoding.pap_encoding,
+             src.algebraic_encoding.pap_encoding);
+    // Cayley-graph dispatcherless CFG mesh
+    mergeOpt(dst.cayley_mesh.enabled, src.cayley_mesh.enabled);
+    mergeOpt(dst.cayley_mesh.probability, src.cayley_mesh.probability);
+    mergeOpt(dst.cayley_mesh.router_fanout, src.cayley_mesh.router_fanout);
+    mergeOpt(dst.cayley_mesh.decoy_blocks, src.cayley_mesh.decoy_blocks);
     mergeOpt(dst.microcode_stress.alias_stores,
              src.microcode_stress.alias_stores);
     // Caller-keyed indirect call dispatch

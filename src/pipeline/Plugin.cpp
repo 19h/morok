@@ -17,14 +17,18 @@
 #include "morok/config/TomlLoader.hpp"
 #include "morok/passes/AdversarialFunctionMerging.hpp"
 #include "morok/passes/AdversarialSelfTuning.hpp"
+#include "morok/passes/AlgebraicEncoding.hpp"
 #include "morok/passes/AliasOpaquePredicates.hpp"
 #include "morok/passes/AntiAnalysis.hpp"
 #include "morok/passes/ArithmeticTables.hpp"
 #include "morok/passes/BogusControlFlow.hpp"
 #include "morok/passes/CallerKeyedDispatch.hpp"
+#include "morok/passes/CayleyMesh.hpp"
+#include "morok/passes/ChameleonAbi.hpp"
 #include "morok/passes/ChaosStateMachine.hpp"
 #include "morok/passes/CoherentDecoys.hpp"
 #include "morok/passes/ConstantEncryption.hpp"
+#include "morok/passes/CpsTailChain.hpp"
 #include "morok/passes/DataEntangledFlattening.hpp"
 #include "morok/passes/DataFlowIntegrity.hpp"
 #include "morok/passes/DecoyStrings.hpp"
@@ -52,6 +56,7 @@
 #include "morok/passes/PerBuildPolymorphism.hpp"
 #include "morok/passes/PhiTangling.hpp"
 #include "morok/passes/PointerLaundering.hpp"
+#include "morok/passes/RnsArithmetic.hpp"
 #include "morok/passes/SealedBlob.hpp"
 #include "morok/passes/SelfChecksumConstants.hpp"
 #include "morok/passes/ShamirShare.hpp"
@@ -586,6 +591,14 @@ PassPluginLibraryInfo getPluginInfo() {
                         MPM.addPass(passes::VTableIntegrityPass());
                         return true;
                     }
+                    if (name == "morok-chameleon-abi") {
+                        MPM.addPass(passes::ChameleonAbiPass());
+                        return true;
+                    }
+                    if (name == "morok-cps-tail") {
+                        MPM.addPass(passes::CpsTailChainPass());
+                        return true;
+                    }
                     return false;
                 });
 
@@ -733,6 +746,18 @@ PassPluginLibraryInfo getPluginInfo() {
                     }
                     if (name == "morok-indbr") {
                         FPM.addPass(passes::IndirectBranchPass());
+                        return true;
+                    }
+                    if (name == "morok-rns-arith") {
+                        FPM.addPass(passes::RnsArithmeticPass());
+                        return true;
+                    }
+                    if (name == "morok-alg-encode") {
+                        FPM.addPass(passes::AlgebraicEncodingPass());
+                        return true;
+                    }
+                    if (name == "morok-cayley-mesh") {
+                        FPM.addPass(passes::CayleyMeshPass());
                         return true;
                     }
                     return false;

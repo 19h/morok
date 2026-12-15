@@ -24,6 +24,9 @@ morok_add_unit_test(morok_core_tests
     test_entropy.cpp
     test_chacha20_poly1305.cpp
     test_sha1.cpp
+    test_rns_crt.cpp
+    test_algebraic_rings.cpp
+    test_cayley_group.cpp
   LINK
     morok::core
   LABELS core unit)

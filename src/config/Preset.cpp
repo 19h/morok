@@ -325,6 +325,11 @@ PassConfig makeLow() {
     c.scheduler_step_oracles.enabled = false;
     c.trap_oracles.enabled = false;
     c.decoy_strings.enabled = true;
+    c.chameleon_abi.enabled = false;
+    c.cps_tail_chain.enabled = false;
+    c.rns_arithmetic.enabled = false;
+    c.algebraic_encoding.enabled = false;
+    c.cayley_mesh.enabled = false;
     return c;
 }
 
@@ -587,6 +592,11 @@ PassConfig makeMid() {
     c.scheduler_step_oracles.enabled = false;
     c.trap_oracles.enabled = false;
     c.decoy_strings.enabled = true;
+    c.chameleon_abi.enabled = false;
+    c.cps_tail_chain.enabled = false;
+    c.rns_arithmetic.enabled = false;
+    c.algebraic_encoding.enabled = false;
+    c.cayley_mesh.enabled = false;
     return c;
 }
 
@@ -863,6 +873,39 @@ PassConfig makeHigh() {
     c.scheduler_step_oracles.enabled = false;
     c.trap_oracles.enabled = false;
     c.decoy_strings.enabled = true;
+
+    c.chameleon_abi.enabled = true;
+    c.chameleon_abi.probability = 70;
+    c.chameleon_abi.max_functions = 16;
+    c.chameleon_abi.max_decoy_args = 2;
+    c.chameleon_abi.wrap_public = true;
+    c.chameleon_abi.shadow_return = true;
+    c.chameleon_abi.vector_smuggle = true;
+    c.chameleon_abi.register_carousel = true;
+
+    c.cps_tail_chain.enabled = true;
+    c.cps_tail_chain.probability = 100;
+    c.cps_tail_chain.max_functions = 6;
+    c.cps_tail_chain.max_blocks = 32;
+    c.cps_tail_chain.interleave_tables = true;
+
+    c.rns_arithmetic.enabled = true;
+    c.rns_arithmetic.probability = 25;
+    c.rns_arithmetic.max_ops = 6;
+    c.rns_arithmetic.use_simd = true;
+    c.rns_arithmetic.affine_blinding = true;
+
+    c.algebraic_encoding.enabled = true;
+    c.algebraic_encoding.probability = 35;
+    c.algebraic_encoding.max_ops = 8;
+    c.algebraic_encoding.encode_loops = true;
+    c.algebraic_encoding.matrix_conjugation = true;
+    c.algebraic_encoding.pap_encoding = true;
+
+    c.cayley_mesh.enabled = true;
+    c.cayley_mesh.probability = 100;
+    c.cayley_mesh.router_fanout = 2;
+    c.cayley_mesh.decoy_blocks = 2;
     return c;
 }
 
@@ -1163,6 +1206,39 @@ PassConfig makeMax() {
     c.nanomites.probability = 100;
     c.nanomites.max_sites = 16;
     c.decoy_strings.enabled = true;
+
+    c.chameleon_abi.enabled = true;
+    c.chameleon_abi.probability = 100;
+    c.chameleon_abi.max_functions = 32;
+    c.chameleon_abi.max_decoy_args = 3;
+    c.chameleon_abi.wrap_public = true;
+    c.chameleon_abi.shadow_return = true;
+    c.chameleon_abi.vector_smuggle = true;
+    c.chameleon_abi.register_carousel = true;
+
+    c.cps_tail_chain.enabled = true;
+    c.cps_tail_chain.probability = 100;
+    c.cps_tail_chain.max_functions = 16;
+    c.cps_tail_chain.max_blocks = 48;
+    c.cps_tail_chain.interleave_tables = true;
+
+    c.rns_arithmetic.enabled = true;
+    c.rns_arithmetic.probability = 35;
+    c.rns_arithmetic.max_ops = 10;
+    c.rns_arithmetic.use_simd = true;
+    c.rns_arithmetic.affine_blinding = true;
+
+    c.algebraic_encoding.enabled = true;
+    c.algebraic_encoding.probability = 50;
+    c.algebraic_encoding.max_ops = 12;
+    c.algebraic_encoding.encode_loops = true;
+    c.algebraic_encoding.matrix_conjugation = true;
+    c.algebraic_encoding.pap_encoding = true;
+
+    c.cayley_mesh.enabled = true;
+    c.cayley_mesh.probability = 100;
+    c.cayley_mesh.router_fanout = 2;
+    c.cayley_mesh.decoy_blocks = 3;
     return c;
 }
 

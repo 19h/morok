@@ -30,12 +30,16 @@ morok_add_unit_test(morok_ir_tests
     # --- deep per-pass suites (one file per pass) ---
     test_adversarial_function_merging.cpp
     test_adversarial_self_tuning.cpp
+    test_algebraic_encoding.cpp
     test_anti_analysis.cpp
     test_arithmetic_tables.cpp
     test_caller_keyed_dispatch.cpp
+    test_cayley_mesh.cpp
+    test_chameleon_abi.cpp
     test_chaos_state_machine.cpp
     test_coherent_decoys.cpp
     test_constant_encryption.cpp
+    test_cps_tail_chain.cpp
     test_data_entangled_flattening.cpp
     test_data_flow_integrity.cpp
     test_decoy_strings.cpp
@@ -61,6 +65,7 @@ morok_add_unit_test(morok_ir_tests
     test_per_build_polymorphism.cpp
     test_phi_tangling.cpp
     test_pointer_laundering.cpp
+    test_rns_arithmetic.cpp
     test_runtime_seal.cpp
     test_sealed_blob.cpp
     test_self_checksum_constants.cpp

@@ -9,6 +9,7 @@
 add_library(morok_passes STATIC
   AdversarialFunctionMerging.cpp
   AdversarialSelfTuning.cpp
+  AlgebraicEncoding.cpp
   Substitution.cpp
   Mba.cpp
   ConstantEncryption.cpp
@@ -65,6 +66,10 @@ add_library(morok_passes STATIC
   IndirectBranch.cpp
   FunctionCallObfuscate.cpp
   AntiAnalysis.cpp
+  ChameleonAbi.cpp
+  CayleyMesh.cpp
+  CpsTailChain.cpp
+  RnsArithmetic.cpp
   DecoyStrings.cpp
   VTableIntegrity.cpp)
 add_library(morok::passes ALIAS morok_passes)

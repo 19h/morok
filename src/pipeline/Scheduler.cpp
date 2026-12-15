@@ -12,14 +12,18 @@
 #include "morok/ir/IRRandom.hpp"
 #include "morok/passes/AdversarialFunctionMerging.hpp"
 #include "morok/passes/AdversarialSelfTuning.hpp"
+#include "morok/passes/AlgebraicEncoding.hpp"
 #include "morok/passes/AliasOpaquePredicates.hpp"
 #include "morok/passes/AntiAnalysis.hpp"
 #include "morok/passes/ArithmeticTables.hpp"
 #include "morok/passes/BogusControlFlow.hpp"
 #include "morok/passes/CallerKeyedDispatch.hpp"
+#include "morok/passes/CayleyMesh.hpp"
+#include "morok/passes/ChameleonAbi.hpp"
 #include "morok/passes/ChaosStateMachine.hpp"
 #include "morok/passes/CoherentDecoys.hpp"
 #include "morok/passes/ConstantEncryption.hpp"
+#include "morok/passes/CpsTailChain.hpp"
 #include "morok/passes/DataEntangledFlattening.hpp"
 #include "morok/passes/DataFlowIntegrity.hpp"
 #include "morok/passes/DecoyStrings.hpp"
@@ -50,6 +54,7 @@
 #include "morok/passes/PhiTangling.hpp"
 #include "morok/passes/PointerLaundering.hpp"
 #include "morok/passes/ReturnlessDispatch.hpp"
+#include "morok/passes/RnsArithmetic.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
 #include "morok/passes/SealedBlob.hpp"
 #include "morok/passes/SelfChecksumConstants.hpp"
@@ -841,6 +846,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
         changed |= passes::functionFissionModule(M, p, rng);
     }
 
+    SmallVector<Function *, 16> CpsPending;
     if (InitialModuleGrowthOk) {
         std::uint64_t VisitedEligibleFunctions = 0;
         for (Function &F : M) {
@@ -874,6 +880,25 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
                 passes::ConstEncParams p;
                 p.share_count = eff.const_enc.share_count.value_or(2);
                 changed |= passes::deSwitchGateConstantsFunction(F, p, rng);
+            }
+
+            // Algebraic polynomial & GL_2(Z/2^wZ) matrix-ring encoding runs
+            // before split/BCF so canonical loop induction variables are still
+            // intact and get conjugated into degree-4 Rivest step polynomials.
+            if (growthFunctionOk(F) &&
+                ir::shouldObfuscate(
+                    F, "algencode",
+                    eff.algebraic_encoding.enabled.value_or(false))) {
+                passes::AlgebraicEncodingParams p;
+                p.probability = eff.algebraic_encoding.probability.value_or(40);
+                p.max_ops = eff.algebraic_encoding.max_ops.value_or(16);
+                p.encode_loops =
+                    eff.algebraic_encoding.encode_loops.value_or(true);
+                p.matrix_conjugation =
+                    eff.algebraic_encoding.matrix_conjugation.value_or(true);
+                p.pap_encoding =
+                    eff.algebraic_encoding.pap_encoding.value_or(true);
+                changed |= passes::algebraicEncodingFunction(F, p, rng);
             }
 
             // Structural passes first: split creates more dispatch targets,
@@ -927,6 +952,21 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
                     passes::mbaFunction(F, mbaParams(eff.mba, Sensitive), rng);
             }
 
+            // 4-channel SIMD RNS/CRT arithmetic lifting (division-free Barrett
+            // reduction + Garner CRT reconstruction).
+            if (growthFunctionOk(F) &&
+                ir::shouldObfuscate(
+                    F, "rnsarith",
+                    eff.rns_arithmetic.enabled.value_or(false))) {
+                passes::RnsArithmeticParams p;
+                p.probability = eff.rns_arithmetic.probability.value_or(35);
+                p.max_ops = eff.rns_arithmetic.max_ops.value_or(16);
+                p.use_simd = eff.rns_arithmetic.use_simd.value_or(true);
+                p.affine_blinding =
+                    eff.rns_arithmetic.affine_blinding.value_or(true);
+                changed |= passes::rnsArithmeticFunction(F, p, rng);
+            }
+
             // Add small volatile-neutral webs after Sub/MBA have expanded
             // scalar expressions but before CFG-heavy passes make the local
             // value graph harder to place near the original operation.
@@ -976,52 +1016,130 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
                 changed |= passes::coherentDecoysFunction(F, p, rng);
             }
 
-            // Exactly one control-flow-flattening layer per function, after the
-            // value-level passes: prefer non-invertible encoded states, then
-            // data-entangled state updates, then the chaos state machine, then
-            // plain flattening.
-            bool flattened = false;
-            if (explosiveFunctionOk(F) &&
-                ir::shouldObfuscate(
-                    F, "nistate",
-                    eff.non_invertible_state.enabled.value_or(false))) {
-                passes::NonInvertibleStateParams p;
-                p.max_terms = eff.non_invertible_state.max_terms.value_or(4);
-                p.rounds = eff.non_invertible_state.rounds.value_or(3);
-                flattened = passes::nonInvertibleStateFunction(F, p, rng);
-                changed |= flattened;
-            }
-            if (!flattened && explosiveFunctionOk(F) &&
-                ir::shouldObfuscate(
-                    F, "entfla",
-                    eff.data_entangled_flatten.enabled.value_or(false))) {
-                passes::DataEntangledFlattenParams p;
-                p.max_terms = eff.data_entangled_flatten.max_terms.value_or(4);
-                flattened = passes::dataEntangledFlattenFunction(F, p, rng);
-                changed |= flattened;
-            }
-            if (!flattened && explosiveFunctionOk(F) &&
-                ir::shouldObfuscate(F, "csm",
-                                    eff.csm.enabled.value_or(false))) {
-                passes::CsmParams p;
-                p.generator = eff.csm.generator.value_or(
-                                  config::CsmGenerator::Logistic) ==
-                                      config::CsmGenerator::TFunction
-                                  ? passes::CsmGenerator::TFunction
-                                  : passes::CsmGenerator::Logistic;
-                p.tf_const = eff.csm.tf_const.value_or(0);
-                p.warmup = eff.csm.warmup.value_or(64);
-                p.nested_dispatch = eff.csm.nested_dispatch.value_or(false);
-                flattened = passes::chaosStateMachineFunction(F, p, rng);
-                changed |= flattened;
-            }
-            if (!flattened && explosiveFunctionOk(F) &&
-                ir::shouldObfuscate(F, "fla",
-                                    eff.flatten.enabled.value_or(false))) {
-                changed |= passes::flattenFunction(F, rng);
+            // Exactly one CFG-structuring paradigm per function, drawn from
+            // the shuffled pool of enabled paradigms so functions in the same
+            // binary exhibit heterogeneous CFG topologies (Cayley-graph mesh,
+            // CPS musttail continuations, non-invertible state, data-entangled
+            // flattening, chaos state machine, or plain flattening).
+            bool selectedForCps = false;
+            if (explosiveFunctionOk(F)) {
+                enum class CfgKind : std::uint8_t {
+                    CayleyMesh,
+                    CpsTail,
+                    NiState,
+                    EntFla,
+                    Csm,
+                    Flatten,
+                };
+                SmallVector<CfgKind, 6> CfgPool;
+                if (ir::shouldObfuscate(
+                        F, "cayleymesh",
+                        eff.cayley_mesh.enabled.value_or(false)))
+                    CfgPool.push_back(CfgKind::CayleyMesh);
+                if (ir::shouldObfuscate(
+                        F, "cpstail",
+                        eff.cps_tail_chain.enabled.value_or(false))) {
+                    passes::CpsTailChainParams cp;
+                    cp.max_blocks = eff.cps_tail_chain.max_blocks.value_or(48);
+                    const std::uint32_t cpsMaxFns =
+                        eff.cps_tail_chain.max_functions.value_or(16);
+                    if (CpsPending.size() < cpsMaxFns &&
+                        passes::isCpsTailChainEligible(F, cp))
+                        CfgPool.push_back(CfgKind::CpsTail);
+                }
+                if (ir::shouldObfuscate(
+                        F, "nistate",
+                        eff.non_invertible_state.enabled.value_or(false)))
+                    CfgPool.push_back(CfgKind::NiState);
+                if (ir::shouldObfuscate(
+                        F, "entfla",
+                        eff.data_entangled_flatten.enabled.value_or(false)))
+                    CfgPool.push_back(CfgKind::EntFla);
+                if (ir::shouldObfuscate(F, "csm",
+                                        eff.csm.enabled.value_or(false)))
+                    CfgPool.push_back(CfgKind::Csm);
+                if (ir::shouldObfuscate(F, "fla",
+                                        eff.flatten.enabled.value_or(false)))
+                    CfgPool.push_back(CfgKind::Flatten);
+
+                for (std::size_t i = CfgPool.size(); i > 1; --i) {
+                    const std::size_t j =
+                        rng.range(static_cast<std::uint32_t>(i));
+                    std::swap(CfgPool[i - 1], CfgPool[j]);
+                }
+
+                bool flattened = false;
+                for (CfgKind Kind : CfgPool) {
+                    if (flattened)
+                        break;
+                    switch (Kind) {
+                    case CfgKind::CayleyMesh: {
+                        passes::CayleyMeshParams p;
+                        p.probability =
+                            eff.cayley_mesh.probability.value_or(100);
+                        p.router_fanout =
+                            eff.cayley_mesh.router_fanout.value_or(2);
+                        p.decoy_blocks =
+                            eff.cayley_mesh.decoy_blocks.value_or(2);
+                        flattened = passes::cayleyMeshFunction(F, p, rng);
+                        changed |= flattened;
+                        break;
+                    }
+                    case CfgKind::CpsTail: {
+                        const std::uint32_t prob =
+                            eff.cps_tail_chain.probability.value_or(100);
+                        if (rng.chance(prob)) {
+                            CpsPending.push_back(&F);
+                            selectedForCps = true;
+                            flattened = true;
+                        }
+                        break;
+                    }
+                    case CfgKind::NiState: {
+                        passes::NonInvertibleStateParams p;
+                        p.max_terms =
+                            eff.non_invertible_state.max_terms.value_or(4);
+                        p.rounds = eff.non_invertible_state.rounds.value_or(3);
+                        flattened =
+                            passes::nonInvertibleStateFunction(F, p, rng);
+                        changed |= flattened;
+                        break;
+                    }
+                    case CfgKind::EntFla: {
+                        passes::DataEntangledFlattenParams p;
+                        p.max_terms =
+                            eff.data_entangled_flatten.max_terms.value_or(4);
+                        flattened =
+                            passes::dataEntangledFlattenFunction(F, p, rng);
+                        changed |= flattened;
+                        break;
+                    }
+                    case CfgKind::Csm: {
+                        passes::CsmParams p;
+                        p.generator = eff.csm.generator.value_or(
+                                          config::CsmGenerator::Logistic) ==
+                                              config::CsmGenerator::TFunction
+                                          ? passes::CsmGenerator::TFunction
+                                          : passes::CsmGenerator::Logistic;
+                        p.tf_const = eff.csm.tf_const.value_or(0);
+                        p.warmup = eff.csm.warmup.value_or(64);
+                        p.nested_dispatch =
+                            eff.csm.nested_dispatch.value_or(false);
+                        flattened =
+                            passes::chaosStateMachineFunction(F, p, rng);
+                        changed |= flattened;
+                        break;
+                    }
+                    case CfgKind::Flatten: {
+                        flattened = passes::flattenFunction(F, rng);
+                        changed |= flattened;
+                        break;
+                    }
+                    }
+                }
             }
 
-            if (heavyFunctionOk(F) &&
+            if (!selectedForCps && heavyFunctionOk(F) &&
                 ir::shouldObfuscate(F, "stateop",
                                     eff.state_opaque.enabled.value_or(false))) {
                 passes::StateOpParams p;
@@ -1031,7 +1149,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
                 changed |= passes::stateOpaquePredicatesFunction(F, p, rng);
             }
 
-            if (heavyFunctionOk(F) &&
+            if (!selectedForCps && heavyFunctionOk(F) &&
                 ir::shouldObfuscate(
                     F, "ifsm",
                     eff.interprocedural_fsm.enabled.value_or(false))) {
@@ -1080,7 +1198,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
             // Force dynamic stack-pointer deltas after static locals have been
             // coalesced, while leaving the generated stack slots available for
             // the pointer-laundering pass below.
-            if (heavyFunctionOk(F) &&
+            if (!selectedForCps && heavyFunctionOk(F) &&
                 ir::shouldObfuscate(F, "stackdelta",
                                     eff.stack_delta.enabled.value_or(false))) {
                 passes::StackDeltaParams p;
@@ -1096,7 +1214,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
             // Persistently pressure the backend into realigned/dynamic stack
             // frames and escape selected frame addresses before pointer
             // laundering obscures the emitted GEP/int traffic.
-            if (heavyFunctionOk(F) &&
+            if (!selectedForCps && heavyFunctionOk(F) &&
                 ir::shouldObfuscate(F, "stackrebase",
                                     eff.stack_rebase.enabled.value_or(false))) {
                 passes::StackRebaseParams p;
@@ -1160,7 +1278,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
 
             // Uniform primitive lowering moves byte ops to tables and selected
             // direct branch structure to memory-loaded indirect dispatch.
-            if (growthFunctionOk(F) &&
+            if (!selectedForCps && growthFunctionOk(F) &&
                 ir::shouldObfuscate(
                     F, "uniform", eff.uniform_lower.enabled.value_or(false))) {
                 passes::UniformLowerParams p;
@@ -1188,7 +1306,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
 
             // Anti-DSE decoy loops run after flattening/vectorization so their
             // indirectbr regions do not block the CFG-structuring passes.
-            if (explosiveFunctionOk(F) &&
+            if (!selectedForCps && explosiveFunctionOk(F) &&
                 ir::shouldObfuscate(
                     F, "pathexplode",
                     eff.path_explosion.enabled.value_or(false))) {
@@ -1231,7 +1349,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
             // Dispatcherless routing converts remaining direct
             // branches/switches to local indirectbr table lookups after every
             // CFG-structuring pass.
-            if (explosiveFunctionOk(F) &&
+            if (!selectedForCps && explosiveFunctionOk(F) &&
                 ir::shouldObfuscate(
                     F, "dispatchless",
                     eff.dispatcherless.enabled.value_or(false))) {
@@ -1246,7 +1364,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
             // decoy destinations after real routing has been lowered, so this
             // pass stresses decompiler microcode without blocking earlier CFG
             // transforms.
-            if (explosiveFunctionOk(F) &&
+            if (!selectedForCps && explosiveFunctionOk(F) &&
                 ir::shouldObfuscate(
                     F, "microstress",
                     eff.microcode_stress.enabled.value_or(false))) {
@@ -1357,7 +1475,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
 
             // Indirect branching last per function (it consumes the conditional
             // branches the other passes leave behind).
-            if (heavyFunctionOk(F) &&
+            if (!selectedForCps && heavyFunctionOk(F) &&
                 ir::shouldObfuscate(F, "indibran",
                                     eff.indir_branch.enabled.value_or(false))) {
                 passes::IndirParams p;
@@ -1370,6 +1488,20 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
             // growth budget).
             F.addFnAttr("morok.reached");
         }
+    }
+
+    // Finalize CPS tail-chain continuations selected in the exclusive CFG pool,
+    // interleaving same-ReturnType continuation tables across functions now
+    // that per-function arithmetic & integrity passes have finished.
+    if (!CpsPending.empty()) {
+        passes::CpsTailChainParams p;
+        p.probability = 100;
+        p.max_functions =
+            config_.passes.cps_tail_chain.max_functions.value_or(16);
+        p.max_blocks = config_.passes.cps_tail_chain.max_blocks.value_or(48);
+        p.interleave_tables =
+            config_.passes.cps_tail_chain.interleave_tables.value_or(true);
+        changed |= passes::cpsTailChainFunctions(M, CpsPending, p, rng);
     }
 
     // Guaranteed integrity coverage.  The per-function loop above breaks once the
@@ -1413,6 +1545,20 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
             }
             F.addFnAttr("morok.reached");
         }
+    }
+
+    // Finalize CPS tail-chain continuations selected in the exclusive CFG pool,
+    // interleaving same-ReturnType continuation tables across functions now
+    // that per-function arithmetic & integrity passes have finished.
+    if (!CpsPending.empty()) {
+        passes::CpsTailChainParams p;
+        p.probability = 100;
+        p.max_functions =
+            config_.passes.cps_tail_chain.max_functions.value_or(16);
+        p.max_blocks = config_.passes.cps_tail_chain.max_blocks.value_or(48);
+        p.interleave_tables =
+            config_.passes.cps_tail_chain.interleave_tables.value_or(true);
+        changed |= passes::cpsTailChainFunctions(M, CpsPending, p, rng);
     }
 
     // M4: bind reused leaf helpers (l1/g*/… in the validation cluster) to the
@@ -1581,6 +1727,30 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
         wp.probability = config_.passes.func_wrap.probability.value_or(50);
         wp.times = config_.passes.func_wrap.times.value_or(1);
         changed |= passes::functionWrapModule(M, wp, rng);
+    }
+
+    // Chameleon ABI scrambling: abandon the platform C ABI across private/
+    // internal call boundaries (non-C calling conventions, decoy/key slot
+    // stuffing, SIMD lane smuggling, 2-share cross-bank shadow returns,
+    // Register-Bank Carousel) and clone public functions behind thin C-ABI
+    // forwarding trampolines.
+    if (InitialModuleGrowthOk &&
+        config_.passes.chameleon_abi.enabled.value_or(false) &&
+        dispatchModuleOk(measureUserModule(M))) {
+        passes::ChameleonAbiParams p;
+        p.probability = config_.passes.chameleon_abi.probability.value_or(100);
+        p.max_functions =
+            config_.passes.chameleon_abi.max_functions.value_or(32);
+        p.max_decoy_args =
+            config_.passes.chameleon_abi.max_decoy_args.value_or(3);
+        p.wrap_public = config_.passes.chameleon_abi.wrap_public.value_or(true);
+        p.shadow_return =
+            config_.passes.chameleon_abi.shadow_return.value_or(true);
+        p.vector_smuggle =
+            config_.passes.chameleon_abi.vector_smuggle.value_or(true);
+        p.register_carousel =
+            config_.passes.chameleon_abi.register_carousel.value_or(true);
+        changed |= passes::chameleonAbiModule(M, p, rng);
     }
 
     // Final seed-driven diversity layer: reorder the emitted IR layout and add
