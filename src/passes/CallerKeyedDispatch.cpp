@@ -58,7 +58,7 @@ using Builder = IRBuilder<NoFolder>;
 constexpr std::uint32_t kMaxCallsPerModule = 4096;
 constexpr std::uint32_t kMaxRegionBytes = 32;
 constexpr std::uint64_t kPostlinkMagic = 0xC30D5B11A6E48F27ULL;
-constexpr std::uint32_t kPostlinkVersion = 2;
+constexpr std::uint32_t kPostlinkVersion = 3;
 
 struct ArchLayout {
     std::string dispatcher_asm;
@@ -90,7 +90,21 @@ struct Site {
     std::uint64_t add = 0;
     std::uint64_t seal_unsealed = 0;
     std::uint64_t seal_salt = 0;
+    std::uint64_t step_mul = 1;
+    std::uint64_t seal_mul0 = 1;
+    std::uint64_t seal_mul1 = 1;
     std::uint32_t rot = 0;
+    std::uint8_t av_shift = 29;
+    std::uint8_t seal_s0 = 33;
+    std::uint8_t seal_s1 = 29;
+    std::uint8_t seal_s2 = 32;
+
+    std::uint32_t packShifts() const noexcept {
+        return static_cast<std::uint32_t>(av_shift) |
+               (static_cast<std::uint32_t>(seal_s0) << 8) |
+               (static_cast<std::uint32_t>(seal_s1) << 16) |
+               (static_cast<std::uint32_t>(seal_s2) << 24);
+    }
 };
 
 std::optional<Arch> archOf(const Triple &TT) {
@@ -246,36 +260,35 @@ Value *rotl64(Builder &B, Value *V, std::uint32_t Bits, const Twine &Name) {
         B.CreateLShr(V, ConstantInt::get(I64, 64u - Bits), Name + ".r"), Name);
 }
 
-Value *mixSeal64(Builder &B, Value *V, const Twine &Name) {
+Value *mixSeal64(Builder &B, Value *V, const Site &S, const Twine &Name) {
     auto *I64 = B.getInt64Ty();
-    V = B.CreateXor(V, B.CreateLShr(V, ConstantInt::get(I64, 33)),
+    V = B.CreateXor(V, B.CreateLShr(V, ConstantInt::get(I64, S.seal_s0)),
                     Name + ".x0");
-    V = B.CreateMul(V, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                    Name + ".m0");
-    V = B.CreateXor(V, B.CreateLShr(V, ConstantInt::get(I64, 29)),
+    V = B.CreateMul(V, ConstantInt::get(I64, S.seal_mul0), Name + ".m0");
+    V = B.CreateXor(V, B.CreateLShr(V, ConstantInt::get(I64, S.seal_s1)),
                     Name + ".x1");
-    V = B.CreateMul(V, ConstantInt::get(I64, 0xc4ceb9fe1a85ec53ULL),
-                    Name + ".m1");
-    return B.CreateXor(V, B.CreateLShr(V, ConstantInt::get(I64, 32)), Name);
+    V = B.CreateMul(V, ConstantInt::get(I64, S.seal_mul1), Name + ".m1");
+    return B.CreateXor(V, B.CreateLShr(V, ConstantInt::get(I64, S.seal_s2)),
+                       Name);
 }
 
-std::uint64_t mixSealConstant(std::uint64_t V) {
-    V ^= V >> 33;
-    V *= 0xff51afd7ed558ccdULL;
-    V ^= V >> 29;
-    V *= 0xc4ceb9fe1a85ec53ULL;
-    V ^= V >> 32;
+std::uint64_t mixSealConstant(std::uint64_t V, const Site &S) {
+    V ^= V >> S.seal_s0;
+    V *= S.seal_mul0;
+    V ^= V >> S.seal_s1;
+    V *= S.seal_mul1;
+    V ^= V >> S.seal_s2;
     return V;
 }
 
 std::uint64_t sealFailurePoison(const Site &S, std::uint32_t RegionBytes) {
     std::uint64_t X = kPostlinkMagic ^ S.seal_salt;
-    X = mixSealConstant(X + S.salt);
-    X = mixSealConstant(X ^ (S.mul | 1ULL));
-    X = mixSealConstant(X + S.add);
+    X = mixSealConstant(X + S.salt, S);
+    X = mixSealConstant(X ^ (S.mul | 1ULL), S);
+    X = mixSealConstant(X + S.add, S);
     std::uint64_t Shape =
         (static_cast<std::uint64_t>(S.rot) << 32) | RegionBytes;
-    X = mixSealConstant(X ^ Shape);
+    X = mixSealConstant(X ^ Shape, S);
     return X | 1ULL;
 }
 
@@ -299,27 +312,27 @@ Value *emitSealState(Builder &B, Function *Dispatcher, const Site &S,
     Value *TargetDelta = B.CreateSub(Target, Disp, Name + ".target.delta");
     Value *X = B.CreateXor(Encoded, ConstantInt::get(I64, S.seal_salt),
                            Name + ".seed");
-    X = mixSeal64(B, B.CreateXor(X, CodeSize64, Name + ".fold.size"),
+    X = mixSeal64(B, B.CreateXor(X, CodeSize64, Name + ".fold.size"), S,
                   Name + ".mix.size");
-    X = mixSeal64(B, B.CreateAdd(X, SiteDelta, Name + ".fold.site"),
+    X = mixSeal64(B, B.CreateAdd(X, SiteDelta, Name + ".fold.site"), S,
                   Name + ".mix.site");
-    X = mixSeal64(B, B.CreateXor(X, TargetDelta, Name + ".fold.target"),
+    X = mixSeal64(B, B.CreateXor(X, TargetDelta, Name + ".fold.target"), S,
                   Name + ".mix.target");
     X = mixSeal64(
         B, B.CreateAdd(X, ConstantInt::get(I64, S.salt), Name + ".fold.salt"),
-        Name + ".mix.salt");
+        S, Name + ".mix.salt");
     X = mixSeal64(
         B,
         B.CreateXor(X, ConstantInt::get(I64, S.mul | 1ULL), Name + ".fold.mul"),
-        Name + ".mix.mul");
+        S, Name + ".mix.mul");
     X = mixSeal64(
-        B, B.CreateAdd(X, ConstantInt::get(I64, S.add), Name + ".fold.add"),
+        B, B.CreateAdd(X, ConstantInt::get(I64, S.add), Name + ".fold.add"), S,
         Name + ".mix.add");
     std::uint64_t Shape =
         (static_cast<std::uint64_t>(S.rot) << 32) | RegionBytes;
     X = mixSeal64(
         B, B.CreateXor(X, ConstantInt::get(I64, Shape), Name + ".fold.shape"),
-        Name + ".mix.shape");
+        S, Name + ".mix.shape");
     return X;
 }
 
@@ -344,14 +357,14 @@ Value *emitSiteHash(Builder &B, Module &M, Function *Dispatcher,
             B.CreateLoad(I8, BytePtr, /*isVolatile=*/true, "morok.ckd.byte");
         Value *Wide = B.CreateZExt(Byte, I64, "morok.ckd.byte.wide");
         Value *Salted = B.CreateAdd(
-            Wide, ConstantInt::get(I64, S.add + (0x9e3779b97f4a7c15ULL * I)),
+            Wide, ConstantInt::get(I64, S.add + (S.step_mul * I)),
             "morok.ckd.byte.salted");
         H = B.CreateXor(H, Salted, "morok.ckd.hash.x");
         H = B.CreateMul(H, ConstantInt::get(I64, S.mul | 1ULL),
                         "morok.ckd.hash.m");
         H = rotl64(B, H, (S.rot + I) & 63u, "morok.ckd.hash.rot");
         H = B.CreateAdd(H, SiteDelta, "morok.ckd.hash.site");
-        H = B.CreateXor(H, B.CreateLShr(H, ConstantInt::get(I64, 29)),
+        H = B.CreateXor(H, B.CreateLShr(H, ConstantInt::get(I64, S.av_shift)),
                         "morok.ckd.hash.av");
     }
     return H;
@@ -409,7 +422,8 @@ void emitPostlinkManifest(Module &M, ArrayRef<Site> Sites,
     auto *Ptr = PointerType::getUnqual(Ctx);
 
     auto *RecordTy = StructType::get(
-        Ctx, {Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, I64, I64, I64, I64, I32, I32});
+        Ctx, {Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, I64, I64, I64, I64, I64, I64, I64,
+              I32, I32, I32, I32});
     SmallVector<Constant *, 16> Records;
     Records.reserve(Sites.size());
     for (const Site &S : Sites) {
@@ -419,8 +433,12 @@ void emitPostlinkManifest(Module &M, ArrayRef<Site> Sites,
              BlockAddress::get(S.caller, S.block), S.callee,
              ConstantInt::get(I64, S.salt), ConstantInt::get(I64, S.mul),
              ConstantInt::get(I64, S.add), ConstantInt::get(I64, S.seal_salt),
-             ConstantInt::get(I32, S.rot),
-             ConstantInt::get(I32, RegionBytes)}));
+             ConstantInt::get(I64, S.step_mul),
+             ConstantInt::get(I64, S.seal_mul0),
+             ConstantInt::get(I64, S.seal_mul1), ConstantInt::get(I32, S.rot),
+             ConstantInt::get(I32, RegionBytes),
+             ConstantInt::get(I32, S.packShifts()),
+             ConstantInt::get(I32, 0)}));
     }
 
     auto *RecordsTy = ArrayType::get(RecordTy, Records.size());
@@ -735,7 +753,14 @@ bool callerKeyedDispatchModule(Module &M,
         S.add = rng.next();
         S.seal_unsealed = rng.next() | 1ULL;
         S.seal_salt = rng.next();
+        S.step_mul = rng.next() | 1ULL;
+        S.seal_mul0 = rng.next() | 1ULL;
+        S.seal_mul1 = rng.next() | 1ULL;
         S.rot = (rng.range(63) + 1u) & 63u;
+        S.av_shift = static_cast<std::uint8_t>(21u + rng.range(17u));
+        S.seal_s0 = static_cast<std::uint8_t>(27u + rng.range(11u));
+        S.seal_s1 = static_cast<std::uint8_t>(23u + rng.range(13u));
+        S.seal_s2 = static_cast<std::uint8_t>(27u + rng.range(11u));
         S.encoded = makeEncodedSlot(M, rng);
         S.cache = makeCacheSlot(M);
         S.code_size = makeCodeSizeSlot(M);

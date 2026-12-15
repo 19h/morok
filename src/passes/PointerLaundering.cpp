@@ -12,6 +12,8 @@
 
 #include "morok/passes/PointerLaundering.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
@@ -237,11 +239,11 @@ ConstantInt *randomConstant(IntegerType *Ty, ir::IRRandom &rng) {
     return rng.constInt(Ty);
 }
 
-Value *volatileKey(Module &M, IRBuilder<NoFolder> &B, IntegerType *Ty,
-                   ir::IRRandom &rng, const Twine &name) {
+Value *volatileKeyWithInit(Module &M, IRBuilder<NoFolder> &B, IntegerType *Ty,
+                           ConstantInt *Init, const Twine &name) {
     auto *GV = new GlobalVariable(M, Ty, /*isConstant=*/false,
-                                  GlobalValue::PrivateLinkage,
-                                  randomConstant(Ty, rng), "morok.ptr.key");
+                                  GlobalValue::PrivateLinkage, Init,
+                                  "morok.ptr.key");
     GV->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
     GV->setAlignment(Align(8));
     return B.CreateLoad(Ty, GV, /*isVolatile=*/true, name);
@@ -255,18 +257,41 @@ Value *launderPointer(Module &M, const DataLayout &DL, Instruction &user,
     IRBuilder<NoFolder> B(&user);
 
     Value *bits = B.CreatePtrToInt(ptr, IntPtrTy, "morok.ptr.bits");
-    Value *key = volatileKey(M, B, IntPtrTy, rng, "morok.ptr.key.load");
-    Value *mixed = B.CreateXor(bits, key, "morok.ptr.mix");
-    Value *raw = B.CreateXor(mixed, key, "morok.ptr.raw");
+    // Pair two distinct private globals (keeping exact 2 morok.ptr.key globals
+    // per pointer launder) so encode/decode never cancel in pure SSA.
+    const unsigned codec = rng.range(3);
+    ConstantInt *k1 = randomConstant(IntPtrTy, rng);
+    ConstantInt *delta = randomConstant(IntPtrTy, rng);
+    APInt k2Val = (codec == 0) ? (k1->getValue() ^ delta->getValue())
+                               : (k1->getValue() + delta->getValue());
+    ConstantInt *k2 = cast<ConstantInt>(ConstantInt::get(IntPtrTy, k2Val));
+    Value *keyA =
+        volatileKeyWithInit(M, B, IntPtrTy, k1, "morok.ptr.key.load.a");
+    Value *keyB =
+        volatileKeyWithInit(M, B, IntPtrTy, k2, "morok.ptr.key.load.b");
+    Value *raw = nullptr;
+    if (codec == 0) {
+        Value *mixed = B.CreateXor(bits, keyA, "morok.ptr.mix");
+        Value *kRec = B.CreateXor(keyB, delta, "morok.ptr.key.rec");
+        raw = B.CreateXor(mixed, kRec, "morok.ptr.raw");
+    } else if (codec == 1) {
+        Value *mixed = B.CreateAdd(bits, keyA, "morok.ptr.mix");
+        Value *kRec = B.CreateSub(keyB, delta, "morok.ptr.key.rec");
+        raw = B.CreateSub(mixed, kRec, "morok.ptr.raw");
+    } else {
+        Value *mixed = B.CreateSub(bits, keyA, "morok.ptr.mix");
+        Value *kRec = B.CreateSub(keyB, delta, "morok.ptr.key.rec");
+        raw = B.CreateAdd(mixed, kRec, "morok.ptr.raw");
+    }
     Value *round = B.CreateIntToPtr(raw, PtrTy, "morok.ptr.round");
 
-    Value *seed = volatileKey(M, B, IntPtrTy, rng, "morok.ptr.zero.seed");
-    Value *zero = B.CreateSub(seed, seed, "morok.ptr.zero");
+    Value *zero = ir::emitOpaqueZero(B, M, rng, IntPtrTy, bits,
+                                     "morok.ptr.oz");
     return B.CreateGEP(B.getInt8Ty(), round, zero, "morok.ptr.gep");
 }
 
 ScalarLaunderResult launderIntegerBits(IRBuilder<NoFolder> &B, Value *input,
-                                       IntegerType *Ty,
+                                       IntegerType *Ty, ir::IRRandom &rng,
                                        const Twine &outputName) {
     const unsigned bits = Ty->getBitWidth();
     const unsigned lanes = (bits + 7u) / 8u;
@@ -280,37 +305,77 @@ ScalarLaunderResult launderIntegerBits(IRBuilder<NoFolder> &B, Value *input,
         Work = B.CreateZExt(input, WorkTy, "morok.int.wide");
     Value *bytes = B.CreateBitCast(Work, VecTy, "morok.int.bytes");
 
-    SmallVector<int, 16> mask;
-    mask.reserve(lanes);
+    SmallVector<int, 16> perm;
+    perm.reserve(lanes);
     for (unsigned i = 0; i < lanes; ++i)
-        mask.push_back(static_cast<int>(i));
+        perm.push_back(static_cast<int>(i));
+    if (lanes >= 2) {
+        for (unsigned i = lanes; i > 1; --i) {
+            const unsigned j = rng.range(i);
+            std::swap(perm[i - 1], perm[j]);
+        }
+        bool isIdentity = true;
+        for (unsigned i = 0; i < lanes; ++i)
+            if (perm[i] != static_cast<int>(i))
+                isIdentity = false;
+        if (isIdentity)
+            std::swap(perm[0], perm[1]);
+    }
+    SmallVector<int, 16> invPerm(lanes, 0);
+    for (unsigned i = 0; i < lanes; ++i)
+        invPerm[static_cast<unsigned>(perm[i])] = static_cast<int>(i);
+
     Value *shuffled = B.CreateShuffleVector(bytes, PoisonValue::get(VecTy),
-                                            mask, "morok.int.shuffle");
-    Value *wideBack = B.CreateBitCast(shuffled, WorkTy, "morok.int.wide.value");
+                                            perm, "morok.int.shuffle");
+    Value *permInt = B.CreateBitCast(shuffled, WorkTy, "morok.int.perm.bits");
+    Value *salt = rng.constInt(WorkTy);
+    const bool useAdd = rng.range(2) == 0;
+    Value *masked = useAdd ? B.CreateAdd(permInt, salt, "morok.int.perm.mask")
+                           : B.CreateXor(permInt, salt, "morok.int.perm.mask");
+    Value *unmasked =
+        useAdd ? B.CreateSub(masked, salt, "morok.int.perm.unmask")
+               : B.CreateXor(masked, salt, "morok.int.perm.unmask");
+    Value *permVec = B.CreateBitCast(unmasked, VecTy, "morok.int.perm.vec");
+    Value *restored =
+        lanes >= 2
+            ? B.CreateShuffleVector(permVec, PoisonValue::get(VecTy), invPerm,
+                                    "morok.int.unshuffle")
+            : permVec;
+    Value *wideBack = B.CreateBitCast(restored, WorkTy, "morok.int.wide.value");
     Value *back =
         WorkTy == Ty ? wideBack : B.CreateTrunc(wideBack, Ty, outputName);
 
     ScalarLaunderResult result;
     result.replacement = back;
+    auto track = [&](Value *V) {
+        if (auto *Inst = dyn_cast<Instruction>(V))
+            result.generated.push_back(Inst);
+    };
     if (Work != input)
-        result.generated.push_back(cast<Instruction>(Work));
-    result.generated.push_back(cast<Instruction>(bytes));
-    result.generated.push_back(cast<Instruction>(shuffled));
-    result.generated.push_back(cast<Instruction>(wideBack));
+        track(Work);
+    track(bytes);
+    track(shuffled);
+    track(permInt);
+    track(masked);
+    track(unmasked);
+    track(permVec);
+    if (restored != permVec)
+        track(restored);
+    track(wideBack);
     if (back != wideBack)
-        result.generated.push_back(cast<Instruction>(back));
+        track(back);
     return result;
 }
 
-ScalarLaunderResult launderScalar(Instruction &I) {
+ScalarLaunderResult launderScalar(Instruction &I, ir::IRRandom &rng) {
     IRBuilder<NoFolder> B(I.getNextNode());
     if (auto *Ty = dyn_cast<IntegerType>(I.getType()))
-        return launderIntegerBits(B, &I, Ty, "morok.int.value");
+        return launderIntegerBits(B, &I, Ty, rng, "morok.int.value");
 
     auto *CarrierTy = integerCarrierForFp(I.getType());
     Value *bits = B.CreateBitCast(&I, CarrierTy, "morok.int.fpbits");
     ScalarLaunderResult result =
-        launderIntegerBits(B, bits, CarrierTy, "morok.int.fpbits.value");
+        launderIntegerBits(B, bits, CarrierTy, rng, "morok.int.fpbits.value");
     Value *fp =
         B.CreateBitCast(result.replacement, I.getType(), "morok.int.fpvalue");
     result.replacement = fp;
@@ -362,7 +427,7 @@ bool pointerLaunderFunction(Function &F, const PointerLaunderParams &params,
     for (Instruction *I : scalarTargets) {
         if (!rng.chance(params.integer_probability))
             continue;
-        ScalarLaunderResult replacement = launderScalar(*I);
+        ScalarLaunderResult replacement = launderScalar(*I, rng);
         replaceScalarUses(*I, replacement);
         changed = true;
     }

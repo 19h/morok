@@ -12,6 +12,8 @@
 
 #include "morok/passes/ExternalOpaquePredicates.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -86,7 +88,28 @@ StoreInst *volatileStore(Builder &B, Value *V, Value *Ptr) {
     return SI;
 }
 
-Function *ensureContextHelper(Module &M, ir::IRRandom &rng) {
+std::uint64_t contextPairMask(Module &M, ir::IRRandom &rng) {
+    if (NamedMDNode *NMD = M.getNamedMetadata("morok.extop.pmask")) {
+        if (NMD->getNumOperands() > 0) {
+            if (auto *MD = NMD->getOperand(0); MD && MD->getNumOperands() > 0) {
+                if (auto *CMD = dyn_cast<ConstantAsMetadata>(MD->getOperand(0))) {
+                    if (auto *CI = dyn_cast<ConstantInt>(CMD->getValue()))
+                        return CI->getZExtValue() | 1ULL;
+                }
+            }
+        }
+    }
+    const std::uint64_t Mask = rng.next() | 1ULL;
+    LLVMContext &Ctx = M.getContext();
+    NamedMDNode *NMD = M.getOrInsertNamedMetadata("morok.extop.pmask");
+    NMD->addOperand(MDNode::get(
+        Ctx, ConstantAsMetadata::get(
+                 ConstantInt::get(Type::getInt64Ty(Ctx), Mask))));
+    return Mask;
+}
+
+Function *ensureContextHelper(Module &M, std::uint64_t PairMask,
+                              ir::IRRandom &rng) {
     if (Function *F = M.getFunction(kContextName))
         return F;
 
@@ -111,30 +134,50 @@ Function *ensureContextHelper(Module &M, ir::IRRandom &rng) {
     Value *Tag = &*ArgIt;
     Tag->setName("tag");
 
+    // Canonicalize paired tag inputs: even Tag and odd (Tag ^ PairMask) map
+    // to the same canonical tag, so two calls with distinct tag arguments
+    // yield matching outputs through a randomized MixRecipe64.
+    Value *IsOdd = B.CreateICmpNE(
+        B.CreateAnd(Tag, ConstantInt::get(I64, 1), "morok.extop.tag.lsb"),
+        ConstantInt::get(I64, 0), "morok.extop.tag.odd");
+    Value *CanonTag = B.CreateSelect(
+        IsOdd,
+        B.CreateXor(Tag, ConstantInt::get(I64, PairMask),
+                    "morok.extop.tag.unpair"),
+        Tag, "morok.extop.tag.canon");
+
     Value *SeedV = volatileLoad(B, I64, Seed, "morok.extop.seed.load");
     Value *SiteBits = B.CreatePtrToInt(Site, I64, "morok.extop.site");
     Value *Mix = B.CreateXor(SeedV, SiteBits, "morok.extop.mix.site");
-    Mix = B.CreateXor(Mix, Tag, "morok.extop.mix.tag");
-    Mix = B.CreateMul(Mix, ConstantInt::get(I64, rng.next() | 1ull),
-                      "morok.extop.mix.mul");
-    Mix = B.CreateXor(Mix, B.CreateLShr(Mix, 33), "morok.extop.mix.fold");
+    Mix = B.CreateXor(Mix, CanonTag, "morok.extop.mix.tag");
+    const ir::MixRecipe64 Mixer = ir::MixRecipe64::generate(rng);
+    Mix = Mixer.emit(B, Mix, "morok.extop.mix");
     B.CreateRet(Mix);
     return F;
 }
 
 Function *sitePointer(Function &F) { return &F; }
 
-Value *buildPredicate(Builder &B, Function &F, Function *Context,
-                      ir::IRRandom &rng) {
+ir::OpaquePredicate buildPredicate(Builder &B, Function &F, Function *Context,
+                                   std::uint64_t PairMask, ir::IRRandom &rng) {
     auto *I64 = B.getInt64Ty();
     Value *Site = sitePointer(F);
-    Value *Tag = ConstantInt::get(I64, rng.next());
-    auto *A = B.CreateCall(Context->getFunctionType(), Context, {Site, Tag},
+    const std::uint64_t TagEven = rng.next() & ~1ULL;
+    const std::uint64_t TagOdd = TagEven ^ PairMask;
+    const bool SwapOrder = rng.chance(50);
+    Value *TagA = ConstantInt::get(I64, SwapOrder ? TagOdd : TagEven);
+    Value *TagB = ConstantInt::get(I64, SwapOrder ? TagEven : TagOdd);
+    auto *A = B.CreateCall(Context->getFunctionType(), Context, {Site, TagA},
                            "morok.extop.a");
-    auto *Bv = B.CreateCall(Context->getFunctionType(), Context, {Site, Tag},
+    auto *Bv = B.CreateCall(Context->getFunctionType(), Context, {Site, TagB},
                             "morok.extop.b");
     Value *Diff = B.CreateXor(A, Bv, "morok.extop.diff");
-    return B.CreateICmpEQ(Diff, ConstantInt::get(I64, 0), "morok.extop.pred");
+    const bool Flip = rng.chance(50);
+    Value *Pred =
+        Flip ? B.CreateICmpNE(Diff, ConstantInt::get(I64, 0), "morok.extop.pred")
+             : B.CreateICmpEQ(Diff, ConstantInt::get(I64, 0),
+                              "morok.extop.pred");
+    return ir::OpaquePredicate{Pred, !Flip};
 }
 
 void buildDecoyBlock(BasicBlock *Decoy, BasicBlock *Body,
@@ -197,21 +240,26 @@ bool externalOpaquePredicatesFunction(Function &F,
             continue;
 
         Module &M = *F.getParent();
+        const std::uint64_t PairMask = contextPairMask(M, rng);
         if (!Context)
-            Context = ensureContextHelper(M, rng);
+            Context = ensureContextHelper(M, PairMask, rng);
         if (!Scratch)
             Scratch = ensureI64Global(M, kScratchName, rng.next());
 
         BasicBlock *Body = SplitBlock(Head, SplitPt);
         Instruction *HeadTerm = Head->getTerminator();
         Builder B(HeadTerm);
-        Value *Pred = buildPredicate(B, F, Context, rng);
+        ir::OpaquePredicate Pred =
+            buildPredicate(B, F, Context, PairMask, rng);
 
         BasicBlock *Decoy =
             BasicBlock::Create(F.getContext(), kDecoyPrefix, &F, Body);
         buildDecoyBlock(Decoy, Body, Scratch, params, rng);
 
-        B.CreateCondBr(Pred, Body, Decoy);
+        if (Pred.realOnTrue)
+            B.CreateCondBr(Pred.cond, Body, Decoy);
+        else
+            B.CreateCondBr(Pred.cond, Decoy, Body);
         HeadTerm->eraseFromParent();
         Changed = true;
         ++Count;

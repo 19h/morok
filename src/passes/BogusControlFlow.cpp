@@ -15,6 +15,7 @@
 #include "morok/passes/BogusControlFlow.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -129,13 +130,10 @@ bool bogusControlFlowFunction(Function &F, const BcfParams &params,
             IRBuilder<> B(headTerm);
             const std::uint32_t depth = std::clamp<std::uint32_t>(
                 params.complexity ? params.complexity : 1, 1, kMaxComplexity);
-            Value *pred = nullptr;
-            for (std::uint32_t d = 0; d < depth; ++d) {
-                Value *a = B.CreateLoad(i32, gv, /*isVolatile=*/true);
-                Value *b = B.CreateLoad(i32, gv, /*isVolatile=*/true);
-                Value *eq = B.CreateICmpEQ(a, b);
-                pred = pred ? B.CreateAnd(pred, eq) : eq;
-            }
+            Value *liveVol = B.CreateLoad(i32, gv, /*isVolatile=*/true);
+            ir::OpaquePredicate op = ir::emitOpaquePredicate(
+                B, M, rng, liveVol, "morok.bcf.op", depth,
+                /*allowFlipPolarity=*/true);
 
             // Junk block: a dead computation that re-joins the body.
             BasicBlock *junk =
@@ -146,7 +144,7 @@ bool bogusControlFlowFunction(Function &F, const BcfParams &params,
             j = JB.CreateXor(j, ConstantInt::get(i32, rng.next() & 0xFFFF));
             // entropy_chain: thread a shared global through every junk arm so the
             // dead computations form a chain.  This arm never executes (the
-            // predicate is always true), so it is semantics-preserving.
+            // predicate is opaque-invariant), so it is semantics-preserving.
             if (params.entropy_chain) {
                 if (!entropyGv)
                     entropyGv = entropyGlobal(M, rng);
@@ -175,7 +173,10 @@ bool bogusControlFlowFunction(Function &F, const BcfParams &params,
             JB.CreateBr(body);
 
             // Replace head's unconditional branch with the guarded one.
-            B.CreateCondBr(pred, body, junk);
+            if (op.realOnTrue)
+                B.CreateCondBr(op.cond, body, junk);
+            else
+                B.CreateCondBr(op.cond, junk, body);
             headTerm->eraseFromParent();
 
             changed = true;

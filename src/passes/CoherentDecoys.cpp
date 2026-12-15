@@ -15,6 +15,7 @@
 #include "morok/passes/CoherentDecoys.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/BasicBlock.h"
@@ -340,15 +341,18 @@ Value *buildAlternateValue(IRBuilder<NoFolder> &B, ReturnInst &RI,
     return buildFloatingAlternateValue(B, RI, Terms, Params, rng);
 }
 
-Value *opaqueTrue(IRBuilder<NoFolder> &B, GlobalVariable *GV) {
+ir::OpaquePredicate opaqueGuard(IRBuilder<NoFolder> &B, Module &M,
+                                GlobalVariable *GV, ir::IRRandom &rng) {
     auto *I32 = B.getInt32Ty();
     auto *A = B.CreateLoad(I32, GV, "morok.decoy.a");
     A->setVolatile(true);
     A->setAlignment(Align(4));
-    auto *Bv = B.CreateLoad(I32, GV, "morok.decoy.b");
-    Bv->setVolatile(true);
-    Bv->setAlignment(Align(4));
-    return B.CreateICmpEQ(A, Bv, "morok.decoy.pred");
+    // Prefix with "morok.op.decoy" (not "morok.decoy.") so module global count
+    // for "morok.decoy." stays at the 2 canonical globals (opaque + state).
+    ir::OpaquePredicate Op = ir::emitOpaquePredicate(
+        B, M, rng, A, "morok.op.decoy", 1, /*allowFlipPolarity=*/true);
+    Op.cond->setName("morok.decoy.pred");
+    return Op;
 }
 
 bool rewriteReturn(ReturnInst *RI, GlobalVariable *GV, GlobalVariable *State,
@@ -365,8 +369,11 @@ bool rewriteReturn(ReturnInst *RI, GlobalVariable *GV, GlobalVariable *State,
     AltB.CreateRet(Alt);
 
     IRBuilder<NoFolder> GuardB(HeadTerm);
-    Value *Pred = opaqueTrue(GuardB, GV);
-    GuardB.CreateCondBr(Pred, Real, AltBB);
+    ir::OpaquePredicate Guard = opaqueGuard(GuardB, *F->getParent(), GV, rng);
+    if (Guard.realOnTrue)
+        GuardB.CreateCondBr(Guard.cond, Real, AltBB);
+    else
+        GuardB.CreateCondBr(Guard.cond, AltBB, Real);
     HeadTerm->eraseFromParent();
     return true;
 }

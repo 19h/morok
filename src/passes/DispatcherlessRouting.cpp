@@ -15,6 +15,7 @@
 #include "morok/passes/DispatcherlessRouting.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/BasicBlock.h"
@@ -284,8 +285,8 @@ Value *tokenFor(IRBuilder<NoFolder> &B, RoutingState &State, Instruction &Term,
     return Token;
 }
 
-Value *volatileCancel(IRBuilder<NoFolder> &B, RoutingState &State,
-                      Value *Token) {
+Value *volatileCancel(IRBuilder<NoFolder> &B, Module &M, RoutingState &State,
+                      Value *Token, ir::IRRandom &rng) {
     auto *I32 = B.getInt32Ty();
     Value *S0 = shadowSlot(B, State.shadow, 0);
     Value *S1 = shadowSlot(B, State.shadow, 1);
@@ -302,7 +303,10 @@ Value *volatileCancel(IRBuilder<NoFolder> &B, RoutingState &State,
     auto *Bv = B.CreateLoad(I32, S1, "morok.dlf.shadow.b");
     Bv->setVolatile(true);
     Bv->setAlignment(Align(4));
-    return B.CreateXor(A, Bv, "morok.dlf.cancel");
+    Value *Diff = (rng.range(2) == 0) ? B.CreateXor(A, Bv, "morok.dlf.diff")
+                                      : B.CreateSub(A, Bv, "morok.dlf.diff");
+    Value *Oz = ir::emitOpaqueZero(B, M, rng, I32, Token, "morok.dlfz");
+    return B.CreateXor(Diff, Oz, "morok.dlf.cancel");
 }
 
 std::vector<BasicBlock *> uniqueSuccessors(ArrayRef<BasicBlock *> Succs) {
@@ -315,6 +319,7 @@ std::vector<BasicBlock *> uniqueSuccessors(ArrayRef<BasicBlock *> Succs) {
 void rewriteSite(RouteSite &Site, RoutingState &State,
                  const DispatcherlessRoutingParams &Params, ir::IRRandom &rng) {
     Instruction *Term = Site.term;
+    Module &M = *Term->getModule();
     IRBuilder<NoFolder> B(Term);
     auto *I64 = B.getInt64Ty();
     auto *PtrTy = PointerType::getUnqual(B.getContext());
@@ -323,8 +328,10 @@ void rewriteSite(RouteSite &Site, RoutingState &State,
     Value *Target = selectedIndex(B, *Term, State.idOf);
     Value *Token = B.CreateFreeze(tokenFor(B, State, *Term, Params, rng),
                                   "morok.dlf.freeze");
-    Value *Next =
-        B.CreateXor(Target, volatileCancel(B, State, Token), "morok.dlf.next");
+    Value *Cancel = volatileCancel(B, M, State, Token, rng);
+    Value *Next = (rng.range(2) == 0)
+                      ? B.CreateXor(Target, Cancel, "morok.dlf.next")
+                      : B.CreateAdd(Target, Cancel, "morok.dlf.next");
     B.CreateStore(Next, State.state);
 
     Value *Idx = B.CreateZExt(Next, I64, "morok.dlf.idx");

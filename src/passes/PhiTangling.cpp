@@ -11,6 +11,8 @@
 
 #include "morok/passes/PhiTangling.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/BasicBlock.h"
@@ -18,6 +20,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/NoFolder.h"
 
 #include <algorithm>
@@ -100,26 +103,61 @@ Value *edgeCopy(PHINode &PN, unsigned incoming, IntegerType *CarrierTy,
                 ir::IRRandom &rng, std::vector<Instruction *> &generated) {
     BasicBlock *Pred = PN.getIncomingBlock(incoming);
     Instruction *Term = Pred->getTerminator();
+    Instruction *Before = Term->getPrevNode();
     IRBuilder<NoFolder> B(Term);
     Value *V = PN.getIncomingValue(incoming);
-    // For a self-loop edge the incoming value IS the PHI, so the carrier
-    // instructions below use the original PHI.  Record every instruction we
-    // create here in `generated` so replaceUses() never rewrites that PHI
-    // operand to the later tangled replacement — which, when this edge copy is
-    // emitted ahead of the replacement (a latch whose first non-PHI is the
-    // terminator), would be an invalid use-before-def.  toCarrier/fromCarrier
-    // can return their input unchanged, so only track newly created values.
+    // Intra-function stack-local volatile opaque zero (zero module globals).
+    Function &F = *Pred->getParent();
+    IRBuilder<NoFolder> EntryB(&*F.getEntryBlock().getFirstInsertionPt());
+    auto *Slot = EntryB.CreateAlloca(CarrierTy, nullptr, "morok.phi.slot");
+    Value *SeedVal = rng.constInt(CarrierTy);
+    B.CreateStore(SeedVal, Slot, /*isVolatile=*/true);
+    Value *L0 = B.CreateLoad(CarrierTy, Slot, /*isVolatile=*/true,
+                             "morok.phi.edge.l0");
+    Value *L1 = B.CreateLoad(CarrierTy, Slot, /*isVolatile=*/true,
+                             "morok.phi.edge.l1");
     Value *Bits = toCarrier(B, V, CarrierTy);
-    if (Bits != V)
-        trackGenerated(Bits, generated);
+    Value *Oz = nullptr;
+    switch (rng.range(3)) {
+    case 0:
+        Oz = B.CreateXor(L0, L1, "morok.phi.edge.oz");
+        break;
+    case 1:
+        Oz = B.CreateSub(L0, L1, "morok.phi.edge.oz");
+        break;
+    default:
+        Oz = B.CreateAnd(L0, B.CreateNot(L1, "morok.phi.edge.n1"),
+                         "morok.phi.edge.oz");
+        break;
+    }
     Value *K = rng.constInt(CarrierTy);
-    Value *Mixed = B.CreateXor(Bits, K, "morok.phi.edge.mix");
-    Value *Copy = B.CreateXor(Mixed, K, "morok.phi.edge.copy.bits");
-    trackGenerated(Mixed, generated);
-    trackGenerated(Copy, generated);
+    Value *Copy = nullptr;
+    switch (rng.range(3)) {
+    case 0: {
+        Value *Mixed = B.CreateXor(Bits, K, "morok.phi.edge.mix");
+        Copy = B.CreateXor(B.CreateAdd(Mixed, Oz, "morok.phi.edge.ent"), K,
+                           "morok.phi.edge.copy.bits");
+        break;
+    }
+    case 1: {
+        Value *Mixed = B.CreateAdd(Bits, K, "morok.phi.edge.mix");
+        Copy = B.CreateSub(B.CreateXor(Mixed, Oz, "morok.phi.edge.ent"), K,
+                           "morok.phi.edge.copy.bits");
+        break;
+    }
+    default: {
+        Value *Inv = B.CreateNot(B.CreateXor(Bits, K, "morok.phi.edge.mix"),
+                                 "morok.phi.edge.not");
+        Copy = B.CreateXor(B.CreateNot(B.CreateXor(Inv, Oz, "morok.phi.edge.ent"),
+                                       "morok.phi.edge.unnot"),
+                           K, "morok.phi.edge.copy.bits");
+        break;
+    }
+    }
     Value *Result = fromCarrier(B, Copy, PN.getType(), "morok.phi.edge.copy");
-    if (Result != Copy)
-        trackGenerated(Result, generated);
+    for (Instruction *Cur = Before ? Before->getNextNode() : &Pred->front();
+         Cur && Cur != Term; Cur = Cur->getNextNode())
+        generated.push_back(Cur);
     return Result;
 }
 

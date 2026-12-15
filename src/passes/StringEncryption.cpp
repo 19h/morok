@@ -712,7 +712,9 @@ SeedProvider createSeedProvider(Module &M, ir::IRRandom &rng) {
     for (unsigned i = 0; i < blobLen; ++i)
         blob[i] = static_cast<std::uint8_t>(rng.next());
     const std::uint64_t kdfSeed = rng.next();
-    const std::uint64_t seedVal = code_region_kdf::hashBytes(blob, kdfSeed);
+    const auto kdfRecipe = ir::HashStepRecipe64::generate(rng);
+    const std::uint64_t seedVal =
+        code_region_kdf::hashBytes(blob, kdfSeed, kdfRecipe);
 
     Constant *blobInit =
         ConstantDataArray::get(ctx, ArrayRef<std::uint8_t>(blob));
@@ -747,7 +749,8 @@ SeedProvider createSeedProvider(Module &M, ir::IRRandom &rng) {
     LoadInst *byte = LB.CreateLoad(i8, bp, "morok.str.seed.byte");
     byte->setVolatile(true);
     byte->setAlignment(Align(1));
-    Value *nh = code_region_kdf::emitHashStep(LB, h, byte, "morok.str.seed");
+    Value *nh = code_region_kdf::emitHashStep(LB, h, byte, kdfRecipe,
+                                              "morok.str.seed");
     Value *ni =
         LB.CreateAdd(iv, ConstantInt::get(i64, 1), "morok.str.seed.next");
     iv->addIncoming(ni, loop);

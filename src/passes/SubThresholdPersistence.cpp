@@ -10,10 +10,13 @@
 
 #include "morok/passes/SubThresholdPersistence.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/NoFolder.h"
 
 #include <algorithm>
@@ -124,10 +127,28 @@ Value *loadSeedAs(Builder &B, AllocaInst *Seed, IntegerType *Ty,
     return B.CreateZExtOrTrunc(Load, Ty, Name + ".cast");
 }
 
-Value *opaqueZero(Builder &B, AllocaInst *Seed, IntegerType *Ty) {
+Value *opaqueZero(Builder &B, Module &M, AllocaInst *Seed, IntegerType *Ty,
+                  ir::IRRandom &rng) {
     Value *A = loadSeedAs(B, Seed, Ty, "morok.threshold.load.a");
     Value *Bv = loadSeedAs(B, Seed, Ty, "morok.threshold.load.b");
-    return B.CreateXor(A, Bv, "morok.threshold.zero");
+    Value *Diff = nullptr;
+    switch (rng.range(3)) {
+    case 0:
+        Diff = B.CreateXor(A, Bv, "morok.threshold.diff");
+        break;
+    case 1:
+        Diff = B.CreateSub(A, Bv, "morok.threshold.diff");
+        break;
+    default: {
+        Value *K = rng.constInt(Ty);
+        Diff = B.CreateSub(B.CreateAdd(A, K, "morok.threshold.ka"),
+                           B.CreateAdd(Bv, K, "morok.threshold.kb"),
+                           "morok.threshold.diff");
+        break;
+    }
+    }
+    Value *Oz = ir::emitOpaqueZero(B, M, rng, Ty, A, "morok.thz");
+    return B.CreateXor(Diff, Oz, "morok.threshold.zero");
 }
 
 Value *cloneBaseOp(Builder &B, BinaryOperator *bo) {
@@ -135,7 +156,7 @@ Value *cloneBaseOp(Builder &B, BinaryOperator *bo) {
                          bo->getOperand(1), "morok.threshold.base");
 }
 
-Value *wrap(BinaryOperator *bo, AllocaInst *Seed,
+Value *wrap(BinaryOperator *bo, Module &M, AllocaInst *Seed,
             const SubThresholdParams &params, ir::IRRandom &rng) {
     Type *ResultTy = bo->getType();
     auto *Ty = ResultTy->isIntegerTy() ? cast<IntegerType>(ResultTy)
@@ -146,7 +167,7 @@ Value *wrap(BinaryOperator *bo, AllocaInst *Seed,
         std::clamp<std::uint32_t>(params.max_terms, 1, 6);
 
     for (std::uint32_t I = 0; I < Terms; ++I) {
-        Value *Zero = opaqueZero(B, Seed, Ty);
+        Value *Zero = opaqueZero(B, M, Seed, Ty, rng);
         Value *Bits = Result;
         if (!ResultTy->isIntegerTy())
             Bits = B.CreateBitCast(Result, Ty, "morok.threshold.bits");
@@ -199,7 +220,7 @@ bool subThresholdPersistFunction(Function &F, const SubThresholdParams &params,
             continue;
         if (!Seed)
             Seed = ensureSeed(F, rng);
-        Value *Replacement = wrap(BO, Seed, params, rng);
+        Value *Replacement = wrap(BO, *F.getParent(), Seed, params, rng);
         BO->replaceAllUsesWith(Replacement);
         BO->eraseFromParent();
         changed = true;

@@ -14,7 +14,6 @@
 #include "llvm/IR/Type.h"
 
 #include <array>
-#include <atomic>
 #include <string>
 #include <vector>
 
@@ -183,14 +182,33 @@ static ConstantInt *wordConstant(IntegerType *IP, std::uint64_t V) {
     return ConstantInt::get(IP, V & wordMask(IP));
 }
 
-static unsigned nextLinuxRawSyscallSite(Module &M) {
-    static std::atomic_uint SiteCounter{0};
-    (void)M;
-    return SiteCounter.fetch_add(1, std::memory_order_relaxed);
+static std::uint64_t moduleRuntimeEntropy(const Module &M) {
+    std::uint64_t H = hashString(M.getModuleIdentifier());
+    for (const GlobalVariable &GV : M.globals()) {
+        StringRef N = GV.getName();
+        if (!N.starts_with("morok.seal.root.") && N != "morok.antidbg.state" &&
+            N != "morok.antihook.state" && N != "morok.envbind.accum" &&
+            N != "morok.cloak.seed" && N != "morok.win.state")
+            continue;
+        if (auto *CI = dyn_cast_or_null<ConstantInt>(GV.getInitializer()))
+            H = mix64(H ^ CI->getZExtValue() ^ hashString(N));
+    }
+    return H;
 }
 
 static std::string rawSysName(unsigned Site, StringRef Role) {
     return (Twine("morok.linux.rawsys.") + Role + "." + Twine(Site)).str();
+}
+
+static unsigned nextLinuxRawSyscallSite(Module &M) {
+    unsigned Site = 0;
+    for (const Function &F : M) {
+        if (F.getName().starts_with("morok.linux.rawsys.nr.materialize."))
+            ++Site;
+    }
+    while (M.getFunction(rawSysName(Site, "nr.materialize")))
+        ++Site;
+    return Site;
 }
 
 static AllocaInst *emitVolatileWordSlot(IRBuilder<> &B, IntegerType *IP,
@@ -229,6 +247,7 @@ static Function *createLinuxNrMaterializer(Module &M, IntegerType *IP,
                                            std::uint64_t Key,
                                            std::uint64_t Guard,
                                            std::uint64_t Check,
+                                           unsigned Codec, bool FlipPolarity,
                                            unsigned Site) {
     LLVMContext &Ctx = M.getContext();
     auto *Fn = Function::Create(FunctionType::get(IP, false),
@@ -260,15 +279,40 @@ static Function *createLinuxNrMaterializer(Module &M, IntegerType *IP,
         emitVolatileWordLoad(DB, IP, KeySlot, rawSysName(Site, "key"));
     Value *GuardV =
         emitVolatileWordLoad(DB, IP, GuardSlot, rawSysName(Site, "guard"));
-    Value *Nr =
-        stripDbgValue(DB.CreateXor(EncV, KeyV, rawSysName(Site, "nr.dec")));
-    Value *OpaqueNr = stripDbgValue(
-        DB.CreateXor(EncV, KeyV, rawSysName(Site, "opaque.nr")));
-    Value *Opaque = stripDbgValue(
-        DB.CreateXor(OpaqueNr, GuardV, rawSysName(Site, "opaque.mix")));
-    Value *Ok = stripDbgValue(DB.CreateICmpEQ(
-        Opaque, wordConstant(IP, Check), rawSysName(Site, "opaque.ok")));
-    stripDbg(DB.CreateCondBr(Ok, Real, Noise));
+
+    auto decodeNr = [&](const std::string &Nm) -> Value * {
+        switch (Codec & 3u) {
+        case 0:
+            return stripDbgValue(DB.CreateXor(EncV, KeyV, Nm));
+        case 1:
+            return stripDbgValue(DB.CreateSub(EncV, KeyV, Nm));
+        case 2:
+            return stripDbgValue(DB.CreateAdd(EncV, KeyV, Nm));
+        default: {
+            Value *Step = stripDbgValue(
+                DB.CreateSub(EncV, GuardV, rawSysName(Site, "nr.step")));
+            return stripDbgValue(DB.CreateXor(Step, KeyV, Nm));
+        }
+        }
+    };
+
+    Value *Nr = decodeNr(rawSysName(Site, "nr.dec"));
+    Value *OpaqueNr = decodeNr(rawSysName(Site, "opaque.nr"));
+    Value *Opaque =
+        (Codec & 1u)
+            ? stripDbgValue(
+                  DB.CreateAdd(OpaqueNr, GuardV, rawSysName(Site, "opaque.mix")))
+            : stripDbgValue(
+                  DB.CreateXor(OpaqueNr, GuardV, rawSysName(Site, "opaque.mix")));
+    if (FlipPolarity) {
+        Value *Bad = stripDbgValue(DB.CreateICmpNE(
+            Opaque, wordConstant(IP, Check), rawSysName(Site, "opaque.ok")));
+        stripDbg(DB.CreateCondBr(Bad, Noise, Real));
+    } else {
+        Value *Ok = stripDbgValue(DB.CreateICmpEQ(
+            Opaque, wordConstant(IP, Check), rawSysName(Site, "opaque.ok")));
+        stripDbg(DB.CreateCondBr(Ok, Real, Noise));
+    }
 
     IRBuilder<> RB(Real);
     RB.SetCurrentDebugLocation(DebugLoc());
@@ -293,11 +337,17 @@ static Value *emitLinuxDirectSyscallAsm(IRBuilder<> &B, Module &M,
     InlineAsm *Syscall = nullptr;
     switch (TT.getArch()) {
     case Triple::x86_64: {
-        StringRef Body = "syscall";
-        if (Variant % 3 == 1)
-            Body = "movq %r10, %r10\nsyscall";
-        else if (Variant % 3 == 2)
-            Body = "leaq 0(%r8), %r8\nsyscall";
+        static constexpr std::array<const char *, 8> kX64Bodies = {
+            "syscall",
+            "movq %r10, %r10\nsyscall",
+            "leaq 0(%r8), %r8\nsyscall",
+            "movq %r9, %r9\nsyscall",
+            "leaq 0(%rdi), %rdi\nsyscall",
+            "xchgq %r8, %r8\nsyscall",
+            "movq %rsi, %rsi\nsyscall",
+            "leaq 0(%rdx), %rdx\nsyscall",
+        };
+        StringRef Body = kX64Bodies[Variant % kX64Bodies.size()];
         Syscall = InlineAsm::get(
             AsmTy, Body,
             "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},"
@@ -306,11 +356,17 @@ static Value *emitLinuxDirectSyscallAsm(IRBuilder<> &B, Module &M,
         break;
     }
     case Triple::aarch64: {
-        StringRef Body = "svc #0";
-        if (Variant % 3 == 1)
-            Body = "mov x0, x0\nsvc #0";
-        else if (Variant % 3 == 2)
-            Body = "orr x1, x1, xzr\nsvc #0";
+        static constexpr std::array<const char *, 8> kArm64Bodies = {
+            "svc #0",
+            "mov x0, x0\nsvc #0",
+            "orr x1, x1, xzr\nsvc #0",
+            "mov x2, x2\nsvc #0",
+            "orr x3, x3, xzr\nsvc #0",
+            "mov x4, x4\nsvc #0",
+            "orr x5, x5, xzr\nsvc #0",
+            "add x8, x8, #0\nsvc #0",
+        };
+        StringRef Body = kArm64Bodies[Variant % kArm64Bodies.size()];
         Syscall = InlineAsm::get(
             AsmTy, Body,
             "={x0},{x8},0,{x1},{x2},{x3},{x4},{x5},~{memory},~{cc}",
@@ -318,11 +374,15 @@ static Value *emitLinuxDirectSyscallAsm(IRBuilder<> &B, Module &M,
         break;
     }
     case Triple::arm: {
-        StringRef Body = "svc #0";
-        if (Variant % 3 == 1)
-            Body = "mov r0, r0\nsvc #0";
-        else if (Variant % 3 == 2)
-            Body = "nop\nsvc #0";
+        static constexpr std::array<const char *, 6> kArmBodies = {
+            "svc #0",
+            "mov r0, r0\nsvc #0",
+            "nop\nsvc #0",
+            "mov r1, r1\nsvc #0",
+            "mov r2, r2\nsvc #0",
+            "orr r3, r3, #0\nsvc #0",
+        };
+        StringRef Body = kArmBodies[Variant % kArmBodies.size()];
         Syscall = InlineAsm::get(
             AsmTy, Body,
             "={r0},{r7},0,{r1},{r2},{r3},{r4},{r5},~{memory},~{cc}",
@@ -347,28 +407,45 @@ static Value *emitHardenedLinuxSyscall(IRBuilder<> &B, Module &M,
     std::string PublicName = Name.str();
     std::uint64_t Mask = wordMask(IP);
     std::uint64_t Plain = static_cast<std::uint64_t>(Number) & Mask;
-    std::uint64_t Seed = mix64(static_cast<std::uint64_t>(Site) ^
-                               (Plain << 17) ^
-                               hashString(PublicName) ^
-                               hashString(M.getModuleIdentifier()));
+    std::uint64_t Seed = mix64(moduleRuntimeEntropy(M) ^
+                               static_cast<std::uint64_t>(Site) ^
+                               (Plain << 17) ^ hashString(PublicName));
     std::uint64_t Key = mix64(Seed ^ 0xa0761d6478bd642fULL) & Mask;
     if (Key == 0 || Key == Plain)
         Key = (Key ^ 0x7f4a7c159e3779b9ULL) & Mask;
     if (Key == 0 || Key == Plain)
         Key = (Key + 0x9e3779b97f4a7c15ULL) & Mask;
-    std::uint64_t Enc = (Plain ^ Key) & Mask;
+    const unsigned Codec = static_cast<unsigned>((Seed >> 40) & 3u);
+    const bool FlipPolarity = ((Seed >> 42) & 1u) != 0;
     std::uint64_t Check = mix64(Seed ^ 0xe7037ed1a0b428dbULL) & Mask;
     if (Check == Plain)
         Check = (Check ^ 0xd1b54a32d192ed03ULL) & Mask;
-    std::uint64_t Guard = (Enc ^ Key ^ Check) & Mask;
+    std::uint64_t Guard =
+        (Codec & 1u) ? ((Check - Plain) & Mask) : ((Plain ^ Check) & Mask);
+    std::uint64_t Enc = 0;
+    switch (Codec) {
+    case 0:
+        Enc = (Plain ^ Key) & Mask;
+        break;
+    case 1:
+        Enc = (Plain + Key) & Mask;
+        break;
+    case 2:
+        Enc = (Plain - Key) & Mask;
+        break;
+    default:
+        Enc = ((Plain ^ Key) + Guard) & Mask;
+        break;
+    }
 
-    Function *Materializer =
-        createLinuxNrMaterializer(M, IP, Enc, Key, Guard, Check, Site);
+    Function *Materializer = createLinuxNrMaterializer(
+        M, IP, Enc, Key, Guard, Check, Codec, FlipPolarity, Site);
     Value *Nr = stripDbgValue(B.CreateCall(Materializer->getFunctionType(),
                                            Materializer, {},
                                            rawSysName(Site, "nr.call")));
-    Value *Result =
-        emitLinuxDirectSyscallAsm(B, M, TT, Nr, SysArgs, Site, PublicName);
+    const unsigned AsmVariant = static_cast<unsigned>(Seed >> 24);
+    Value *Result = emitLinuxDirectSyscallAsm(B, M, TT, Nr, SysArgs, AsmVariant,
+                                              PublicName);
     B.SetCurrentDebugLocation(SavedDL);
     return Result;
 }

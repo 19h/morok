@@ -37,8 +37,8 @@ esac
 
 SRC="programs/cf_license_crackme.c"
 OUT_DIR="${OUT_DIR:-$BUILD_DIR/cross}"
-CLANG="${CLANG:-clang-23}"
-CLANGXX="${CLANGXX:-clang++}"
+CLANG="${CLANG:-}"
+CLANGXX="${CLANGXX:-}"
 PLUGIN="${PLUGIN:-$BUILD_DIR/src/pipeline/libMorok.$DEFAULT_PLUGIN_EXT}"
 PRESET="${PRESET:-max}"
 CONFIG=""
@@ -126,8 +126,10 @@ Options:
   --preset NAME          Morok preset when --config is not used (default: max)
   --config PATH          Morok TOML config instead of a preset
   --seed N               Morok seed; 0 = per-build entropy (default: 0)
-  --clang PATH           C compiler with the Morok pass ABI (default: clang-23)
-  --clangxx PATH         C++ compiler with the Morok pass ABI (default: clang++)
+  --clang PATH           C compiler with the Morok pass ABI (default: from
+                         BUILD_DIR/CMakeCache.txt, else clang-23)
+  --clangxx PATH         C++ compiler with the Morok pass ABI (default: from
+                         BUILD_DIR/CMakeCache.txt, else clang++)
   --plugin PATH          Morok pass plugin (default: host suffix, .dylib on macOS,
                          .so elsewhere)
   --linux-target TRIPLE  Linux target triple (default: host-aware)
@@ -190,6 +192,80 @@ root_path() {
     /*) printf '%s\n' "$1" ;;
     *) printf '%s/%s\n' "$ROOT" "$1" ;;
   esac
+}
+
+cmake_cache_get() {
+  local cache="$1" key="$2"
+  [ -f "$cache" ] || return 1
+  awk -v key="$key" '
+    index($0, key ":") == 1 {
+      eq = index($0, "=")
+      if (eq > 0) {
+        print substr($0, eq + 1)
+        found = 1
+        exit
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$cache"
+}
+
+detect_cached_clang() {
+  local cache="$1" tool="$2" cmake_var="$3"
+  [ -f "$cache" ] || return 1
+
+  local llvm_dir cand dir
+  llvm_dir="$(cmake_cache_get "$cache" "LLVM_DIR" 2>/dev/null || true)"
+  if [ -n "$llvm_dir" ]; then
+    for cand in \
+      "$llvm_dir/../../../bin/$tool" \
+      "$llvm_dir/../../bin/$tool" \
+      "$llvm_dir/../bin/$tool"; do
+      if [ -f "$cand" ] && [ -x "$cand" ]; then
+        dir="$(cd -P "$(dirname "$cand")" 2>/dev/null && pwd)" || continue
+        printf '%s/%s\n' "$dir" "$tool"
+        return 0
+      fi
+    done
+  fi
+
+  local cc base
+  cc="$(cmake_cache_get "$cache" "$cmake_var" 2>/dev/null || true)"
+  if [ -n "$cc" ]; then
+    base="$(basename "$cc")"
+    case "$base" in
+      *clang*)
+        case "$cc" in
+          */*)
+            if [ -f "$cc" ] && [ -x "$cc" ]; then
+              printf '%s\n' "$cc"
+              return 0
+            fi
+            ;;
+          *)
+            if command -v "$cc" >/dev/null 2>&1; then
+              printf '%s\n' "$cc"
+              return 0
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  fi
+
+  return 1
+}
+
+resolve_default_compilers() {
+  local cache="$1" detected=""
+  if [ -z "$CLANG" ]; then
+    detected="$(detect_cached_clang "$cache" "clang" "CMAKE_C_COMPILER" || true)"
+    CLANG="${detected:-clang-23}"
+  fi
+  if [ -z "$CLANGXX" ]; then
+    detected="$(detect_cached_clang "$cache" "clang++" "CMAKE_CXX_COMPILER" || true)"
+    CLANGXX="${detected:-clang++}"
+  fi
 }
 
 canonical_path() {
@@ -339,12 +415,17 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+BUILD_DIR="$(root_path "$BUILD_DIR")"
+resolve_default_compilers "$BUILD_DIR/CMakeCache.txt"
+
 if [ "$EMIT_PLATFORM_DEFAULTS" -eq 1 ]; then
   printf 'host=%s\n' "$HOST_OS"
   printf 'linux=%s\n' "$BUILD_LINUX"
   printf 'macos=%s\n' "$BUILD_MACOS"
   printf 'plugin=%s\n' "$PLUGIN"
   printf 'linux_target=%s\n' "$LINUX_TARGET"
+  printf 'clang=%s\n' "$CLANG"
+  printf 'clangxx=%s\n' "$CLANGXX"
   exit 0
 fi
 
@@ -383,7 +464,6 @@ if [ "$BUILD_MACOS" -eq 1 ] && [ "$HOST_OS" != "Darwin" ]; then
   die "macOS builds require a Darwin host; run with --linux-only or --no-macos on $HOST_OS"
 fi
 
-BUILD_DIR="$(root_path "$BUILD_DIR")"
 SRC="$(root_path "$SRC")"
 OUT_DIR="$(root_path "$OUT_DIR")"
 PLUGIN="$(root_path "$PLUGIN")"

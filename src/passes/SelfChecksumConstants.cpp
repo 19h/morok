@@ -14,8 +14,7 @@
 #include "morok/passes/SelfChecksumConstants.hpp"
 
 #include "morok/ir/InstUtil.hpp"
-
-#include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 #include "morok/passes/CodeRegionKdf.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
 
@@ -86,6 +85,11 @@ struct Runtime {
     std::uint64_t tracer_s0 = 0;
     std::uint64_t expected_hash = 0;
     std::uint64_t seed = 0;
+    std::uint64_t seal_salt = 0;
+    std::uint64_t proof_salt = 0;
+    std::uint64_t tracer_salt = 0;
+    std::uint64_t cache_salt = 0;
+    ir::HashStepRecipe64 hash_recipe{};
 };
 
 struct ActivationDiffCache {
@@ -364,19 +368,23 @@ GlobalVariable *
 createPostlinkManifest(Module &M, Function &Target, StringRef Suffix,
                        GlobalVariable *Region, GlobalVariable *Expected,
                        GlobalVariable *CodeSize, std::uint32_t RegionSize,
-                       std::uint64_t Seed, std::uint64_t ExpectedHash) {
+                       std::uint64_t Seed, std::uint64_t ExpectedHash,
+                       const ir::HashStepRecipe64 &Recipe) {
     LLVMContext &Ctx = M.getContext();
     auto *I32 = Type::getInt32Ty(Ctx);
     auto *I64 = Type::getInt64Ty(Ctx);
     auto *PtrTy = PointerType::getUnqual(Ctx);
     auto *ManifestTy = StructType::get(
-        Ctx, {I64, I32, PtrTy, PtrTy, I32, I64, I64, PtrTy, PtrTy});
+        Ctx, {I64, I32, PtrTy, PtrTy, I32, I64, I64, PtrTy, PtrTy, I64, I64,
+              I32, I32});
     auto *Init = ConstantStruct::get(
         ManifestTy,
-        {ConstantInt::get(I64, kPostlinkMagic), ConstantInt::get(I32, 2),
+        {ConstantInt::get(I64, kPostlinkMagic), ConstantInt::get(I32, 3),
          Region, Expected, ConstantInt::get(I32, RegionSize),
          ConstantInt::get(I64, Seed), ConstantInt::get(I64, ExpectedHash),
-         &Target, CodeSize});
+         &Target, CodeSize, ConstantInt::get(I64, Recipe.mul0),
+         ConstantInt::get(I64, Recipe.mul1),
+         ConstantInt::get(I32, Recipe.packParams()), ConstantInt::get(I32, 0)});
     auto *Manifest = new GlobalVariable(
         M, ManifestTy, /*isConstant=*/true, GlobalValue::PrivateLinkage, Init,
         (Twine("morok.postlink.sc.") + Suffix).str());
@@ -393,18 +401,20 @@ Value *regionPtr(Builder &B, GlobalVariable *Region, Value *Idx) {
                                "morok.sc.region.ptr");
 }
 
-Function *createDiffFunction(Module &M, StringRef Suffix,
-                             GlobalVariable *Region, GlobalVariable *Expected,
-                             GlobalVariable *CodeSize, Function *Target,
-                             GlobalVariable *HeartbeatCrypto,
-                             GlobalVariable *AntidbgSeal,
-                             std::uint64_t AntidbgSealS0,
-                             GlobalVariable *ExternalProofSeal,
-                             std::uint64_t ExternalProofS0,
-                             GlobalVariable *TracerSeal,
-                             std::uint64_t TracerS0,
-                             GlobalVariable *AntiAnalysisPoison,
-                             std::uint64_t Seed, bool FailClosed) {
+Function *createDiffFunction(Module &M, StringRef Suffix, const Runtime &R,
+                             Function *Target, bool FailClosed) {
+    GlobalVariable *Region = R.region;
+    GlobalVariable *Expected = R.expected;
+    GlobalVariable *CodeSize = R.code_size;
+    GlobalVariable *HeartbeatCrypto = R.heartbeat_crypto;
+    GlobalVariable *AntidbgSeal = R.runtime_seal;
+    const std::uint64_t AntidbgSealS0 = R.runtime_seal_s0;
+    GlobalVariable *ExternalProofSeal = R.external_proof_seal;
+    const std::uint64_t ExternalProofS0 = R.external_proof_s0;
+    GlobalVariable *TracerSeal = R.tracer_seal;
+    const std::uint64_t TracerS0 = R.tracer_s0;
+    GlobalVariable *AntiAnalysisPoison = R.anti_analysis_poison;
+    const std::uint64_t Seed = R.seed;
     LLVMContext &Ctx = M.getContext();
     auto *I8 = Type::getInt8Ty(Ctx);
     auto *I32 = Type::getInt32Ty(Ctx);
@@ -436,8 +446,9 @@ Function *createDiffFunction(Module &M, StringRef Suffix,
         LB.CreateLoad(I8, regionPtr(LB, Region, I), "morok.sc.region.byte");
     Byte->setVolatile(true);
     Byte->setAlignment(Align(1));
-    Value *NextH = code_region_kdf::emitHashStep(LB, H, Byte,
-                                                 "morok.sc.hash");
+    Value *NextH =
+        code_region_kdf::emitHashStep(LB, H, Byte, R.hash_recipe,
+                                      "morok.sc.hash");
     Value *NextI =
         LB.CreateAdd(I, ConstantInt::get(I32, 1), "morok.sc.hash.next");
     I->addIncoming(NextI, Loop);
@@ -451,7 +462,8 @@ Function *createDiffFunction(Module &M, StringRef Suffix,
         code_region_kdf::emitSealedCodeHash(CB, CodeCheck, CodeLoop, Exit,
                                             Target, CodeSize, NextH, NextH,
                                             "morok.sc", "morok.sc.final.hash",
-                                            FailClosed);
+                                            R.hash_recipe, FailClosed,
+                                            R.seal_salt);
 
     Builder XB(Exit);
     PHINode *FinalH = CodeHash.final_hash;
@@ -471,24 +483,21 @@ Function *createDiffFunction(Module &M, StringRef Suffix,
         Value *SealDelta = runtime_seal::emitDelta(
             XB, AntidbgSeal, AntidbgSealS0, "morok.sc.runtime_seal");
         Value *SealKey = runtime_seal::emitKdf64(
-            XB, SealDelta, Seed ^ 0xD1F2C3A497586B0EULL,
-            "morok.sc.runtime_seal.kdf");
+            XB, SealDelta, Seed ^ R.seal_salt, "morok.sc.runtime_seal.kdf");
         Diff = XB.CreateXor(Diff, SealKey, "morok.sc.runtime_seal.diff");
     }
     if (ExternalProofSeal) {
         Value *ProofDelta = runtime_seal::emitDelta(
             XB, ExternalProofSeal, ExternalProofS0, "morok.sc.external_proof");
         Value *ProofKey = runtime_seal::emitKdf64(
-            XB, ProofDelta, Seed ^ 0xA529B72F1D3C4E8BULL,
-            "morok.sc.external_proof.kdf");
+            XB, ProofDelta, Seed ^ R.proof_salt, "morok.sc.external_proof.kdf");
         Diff = XB.CreateXor(Diff, ProofKey, "morok.sc.external_proof.diff");
     }
     if (TracerSeal) {
         Value *TracerDelta = runtime_seal::emitDelta(
             XB, TracerSeal, TracerS0, "morok.sc.tracer");
         Value *TracerKey = runtime_seal::emitKdf64(
-            XB, TracerDelta, Seed ^ 0xC8735F2D9E164AB1ULL,
-            "morok.sc.tracer.kdf");
+            XB, TracerDelta, Seed ^ R.tracer_salt, "morok.sc.tracer.kdf");
         Diff = XB.CreateXor(Diff, TracerKey, "morok.sc.tracer.diff");
     }
     if (AntiAnalysisPoison) {
@@ -511,9 +520,14 @@ Runtime createRuntime(Function &F, const SelfChecksumParams &Params,
     const std::uint64_t Seed = Rng.next();
     std::vector<std::uint8_t> Bytes = randomRegion(RegionSize, Rng);
     Runtime R;
-    R.expected_hash =
-        code_region_kdf::hashBytes(
-            ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()), Seed);
+    R.hash_recipe = ir::HashStepRecipe64::generate(Rng);
+    R.seal_salt = Rng.next();
+    R.proof_salt = Rng.next();
+    R.tracer_salt = Rng.next();
+    R.cache_salt = Rng.next();
+    R.expected_hash = code_region_kdf::hashBytes(
+        ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()), Seed,
+        R.hash_recipe);
     R.seed = Seed;
     R.region = createRegion(M, Suffix, Bytes);
     R.expected = createExpected(M, Suffix, R.expected_hash);
@@ -531,12 +545,8 @@ Runtime createRuntime(Function &F, const SelfChecksumParams &Params,
     R.anti_analysis_poison =
         M.getGlobalVariable("morok.antianalysis.poison", /*AllowInternal=*/true);
     createPostlinkManifest(M, F, Suffix, R.region, R.expected, R.code_size,
-                           RegionSize, R.seed, R.expected_hash);
-    R.diff = createDiffFunction(M, Suffix, R.region, R.expected, R.code_size,
-                                &F, R.heartbeat_crypto, R.runtime_seal,
-                                R.runtime_seal_s0, R.external_proof_seal,
-                                R.external_proof_s0, R.tracer_seal,
-                                R.tracer_s0, R.anti_analysis_poison, Seed,
+                           RegionSize, R.seed, R.expected_hash, R.hash_recipe);
+    R.diff = createDiffFunction(M, Suffix, R, &F,
                                 Params.fail_closed_on_unsealed);
     return R;
 }
@@ -592,29 +602,21 @@ Value *mixCacheKey(Builder &B, Value *Key, Value *Word, std::uint64_t Salt,
     Word = zextOrTruncI64(B, Word);
     Key = B.CreateXor(Key, Word, Name + ".xor");
     Key = B.CreateAdd(Key, ConstantInt::get(I64, Salt), Name + ".add");
-    Key = B.CreateXor(Key, B.CreateLShr(Key, ConstantInt::get(I64, 33)),
-                      Name + ".fold33");
-    Key = B.CreateMul(Key, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                      Name + ".mul0");
-    Key = B.CreateXor(Key, B.CreateLShr(Key, ConstantInt::get(I64, 29)),
-                      Name + ".fold29");
-    Key = B.CreateMul(Key, ConstantInt::get(I64, 0xc4ceb9fe1a85ec53ULL),
-                      Name + ".mul1");
-    return B.CreateXor(Key, B.CreateLShr(Key, ConstantInt::get(I64, 32)),
-                       Name + ".fold32");
+    return ir::MixRecipe64::fromSeed(Salt).emit(B, Key, Name);
 }
 
 Value *emitStaticCacheKey(Builder &B, Runtime &R, std::uint64_t Seed,
                           StringRef Prefix) {
     auto *I64 = B.getInt64Ty();
-    Value *Key = ConstantInt::get(I64, Seed ^ R.seed ^ 0x9C15D37B4A7C159EULL);
+    const auto SaltMixer = ir::MixRecipe64::fromSeed(Seed ^ R.cache_salt);
+    Value *Key = ConstantInt::get(I64, Seed ^ R.seed ^ R.cache_salt);
     if (R.code_size) {
         auto *CodeSize =
             B.CreateLoad(B.getInt32Ty(), R.code_size,
                          Twine(Prefix) + ".code_size");
         CodeSize->setVolatile(true);
         CodeSize->setAlignment(Align(4));
-        Key = mixCacheKey(B, Key, CodeSize, Seed ^ 0x61C8864680B583EBULL,
+        Key = mixCacheKey(B, Key, CodeSize, SaltMixer.eval(1),
                           Twine(Prefix) + ".code_size.mix");
     }
     if (R.heartbeat_crypto) {
@@ -623,27 +625,27 @@ Value *emitStaticCacheKey(Builder &B, Runtime &R, std::uint64_t Seed,
         Crypto->setVolatile(true);
         Crypto->setAtomic(AtomicOrdering::Monotonic);
         Crypto->setAlignment(Align(8));
-        Key = mixCacheKey(B, Key, Crypto, Seed ^ 0xD6E8FEB86659FD93ULL,
+        Key = mixCacheKey(B, Key, Crypto, SaltMixer.eval(2),
                           Twine(Prefix) + ".watchdog.mix");
     }
     if (R.runtime_seal) {
         Value *Delta = runtime_seal::emitDelta(
             B, R.runtime_seal, R.runtime_seal_s0,
             Twine(Prefix) + ".runtime_seal");
-        Key = mixCacheKey(B, Key, Delta, Seed ^ 0xD1F2C3A497586B0EULL,
+        Key = mixCacheKey(B, Key, Delta, Seed ^ R.seal_salt,
                           Twine(Prefix) + ".runtime_seal.mix");
     }
     if (R.external_proof_seal) {
         Value *Delta = runtime_seal::emitDelta(
             B, R.external_proof_seal, R.external_proof_s0,
             Twine(Prefix) + ".external_proof");
-        Key = mixCacheKey(B, Key, Delta, Seed ^ 0xA529B72F1D3C4E8BULL,
+        Key = mixCacheKey(B, Key, Delta, Seed ^ R.proof_salt,
                           Twine(Prefix) + ".external_proof.mix");
     }
     if (R.tracer_seal) {
         Value *Delta = runtime_seal::emitDelta(
             B, R.tracer_seal, R.tracer_s0, Twine(Prefix) + ".tracer");
-        Key = mixCacheKey(B, Key, Delta, Seed ^ 0xC8735F2D9E164AB1ULL,
+        Key = mixCacheKey(B, Key, Delta, Seed ^ R.tracer_salt,
                           Twine(Prefix) + ".tracer.mix");
     }
     if (R.anti_analysis_poison) {
@@ -652,7 +654,7 @@ Value *emitStaticCacheKey(Builder &B, Runtime &R, std::uint64_t Seed,
                          Twine(Prefix) + ".poison");
         Poison->setVolatile(true);
         Poison->setAlignment(Align(8));
-        Key = mixCacheKey(B, Key, Poison, Seed ^ 0xBADC0FFEE0DDF00DULL,
+        Key = mixCacheKey(B, Key, Poison, SaltMixer.eval(3),
                           Twine(Prefix) + ".poison.mix");
     }
     return Key;

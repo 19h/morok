@@ -200,15 +200,15 @@ TEST_CASE("typePunFunction emits volatile pun buffers, views, and casts") {
     CHECK(storesVolatile);
     CHECK(loadsVolatile);
 
-    // Byte-multiple integers view memory through a <4 x i8> vector, then
-    // bitcast back to i32.
+    // Byte-multiple integers view memory through an equal-size integer vector
+    // view (e.g. <4 x i8> or <2 x i16>), then bitcast back to i32.
     auto *view = dyn_cast_or_null<LoadInst>(
         findNamedInstruction(*F, "morok.pun.view"));
     REQUIRE(view);
     auto *viewVec = dyn_cast<FixedVectorType>(view->getType());
     REQUIRE(viewVec);
-    CHECK(viewVec->getNumElements() == 4u);
-    CHECK(viewVec->getElementType()->isIntegerTy(8));
+    CHECK(M->getDataLayout().getTypeStoreSize(viewVec).getFixedValue() == 4u);
+    CHECK(viewVec->getElementType()->isIntegerTy());
 
     auto *value = findNamedInstruction(*F, "morok.pun.value");
     REQUIRE(value);
@@ -249,11 +249,14 @@ TEST_CASE("typePunFunction round-trips floats through an integer view") {
 
     CHECK(countNamedAllocas(*F, "morok.pun") == 1);
 
-    // Floats are viewed as an i32 integer, then bitcast back to float.
+    // Floats are viewed through a 4-byte non-FP view (i32 or integer vector),
+    // then bitcast back to float.
     auto *view = dyn_cast_or_null<LoadInst>(
         findNamedInstruction(*F, "morok.pun.view"));
     REQUIRE(view);
-    CHECK(view->getType()->isIntegerTy(32));
+    CHECK_FALSE(view->getType()->isFloatingPointTy());
+    CHECK(M->getDataLayout().getTypeStoreSize(view->getType()).getFixedValue() ==
+          4u);
     CHECK(view->isVolatile());
 
     auto *value = findNamedInstruction(*F, "morok.pun.value");

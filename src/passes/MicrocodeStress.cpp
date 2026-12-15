@@ -14,6 +14,7 @@
 #include "morok/passes/MicrocodeStress.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Attributes.h"
@@ -247,20 +248,40 @@ Value *scratchSlot(Builder &B, AllocaInst *Scratch, std::uint32_t Slot) {
         "morok.micro.scratch.slot");
 }
 
-Value *aliasPtr(Builder &B, Value *Ptr, ir::IRRandom &rng,
+Value *aliasPtr(Builder &B, Module &M, Value *Ptr, ir::IRRandom &rng,
                 const Twine &Name) {
     auto *I64 = B.getInt64Ty();
     Value *Bits = B.CreatePtrToInt(Ptr, I64, Name + ".bits");
+    Value *Oz = ir::emitOpaqueZero(B, M, rng, I64, Bits, "morok.micro.oz");
     Value *Key = ConstantInt::get(I64, rng.next() | 1ull);
-    Value *Masked = B.CreateXor(Bits, Key, Name + ".mask");
-    Value *Raw = B.CreateXor(Masked, Key, Name + ".raw");
+    Value *Raw = nullptr;
+    switch (rng.range(3u)) {
+    case 0u: {
+        Value *Masked = B.CreateXor(Bits, Key, Name + ".mask");
+        Raw = B.CreateXor(B.CreateAdd(Masked, Oz, Name + ".ent"), Key,
+                          Name + ".raw");
+        break;
+    }
+    case 1u: {
+        Value *Masked = B.CreateAdd(Bits, Key, Name + ".mask");
+        Raw = B.CreateSub(B.CreateXor(Masked, Oz, Name + ".ent"), Key,
+                          Name + ".raw");
+        break;
+    }
+    default: {
+        Value *Masked = B.CreateSub(Bits, Key, Name + ".mask");
+        Raw = B.CreateAdd(B.CreateXor(Masked, Oz, Name + ".ent"), Key,
+                          Name + ".raw");
+        break;
+    }
+    }
     return B.CreateIntToPtr(Raw, Ptr->getType(), Name + ".alias");
 }
 
-void volatileAliasStore(Builder &B, AllocaInst *Scratch, Value *Seed,
+void volatileAliasStore(Builder &B, Module &M, AllocaInst *Scratch, Value *Seed,
                         std::uint32_t Slot, ir::IRRandom &rng) {
     auto *I64 = B.getInt64Ty();
-    Value *Ptr = aliasPtr(B, scratchSlot(B, Scratch, Slot), rng,
+    Value *Ptr = aliasPtr(B, M, scratchSlot(B, Scratch, Slot), rng,
                           "morok.micro.alias");
     auto *Prev = B.CreateLoad(I64, Ptr, "morok.micro.prev");
     Prev->setVolatile(true);
@@ -277,67 +298,148 @@ void buildDecoy(BasicBlock *BB, BasicBlock *Body, AllocaInst *Scratch,
                 Value *Seed, const MicrocodeStressParams &Params,
                 std::uint32_t DecoyIndex, ir::IRRandom &rng) {
     Builder B(BB);
+    Module &M = *BB->getParent()->getParent();
     const std::uint32_t Stores =
         std::max<std::uint32_t>(Params.alias_stores, 1);
     for (std::uint32_t I = 0; I != Stores; ++I)
-        volatileAliasStore(B, Scratch, Seed, DecoyIndex + I, rng);
+        volatileAliasStore(B, M, Scratch, Seed, DecoyIndex + I, rng);
     B.CreateBr(Body);
 }
 
-std::optional<std::pair<StringRef, StringRef>>
-antiDisasmHopAsm(const Triple &TT) {
+std::string hexByte(std::uint8_t V) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string S("0x");
+    S.push_back(kHex[(V >> 4) & 0xFu]);
+    S.push_back(kHex[V & 0xFu]);
+    return S;
+}
+
+std::string hexWord32(std::uint32_t V) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string S("0x");
+    for (int Shift = 28; Shift >= 0; Shift -= 4)
+        S.push_back(kHex[(V >> Shift) & 0xFu]);
+    return S;
+}
+
+std::string randomX86DeadBytes(ir::IRRandom &rng, unsigned Count) {
+    // Pick a plausible dead-opcode lead byte followed by randomized payload
+    // bytes so linear-sweep disassemblers desync without any static signature.
+    static constexpr std::uint8_t kLeadOpcodes[] = {0xe8, 0xe9, 0x68, 0xb8,
+                                                    0xba, 0xbf, 0x0f};
+    std::string Out = ".byte ";
+    const std::uint8_t Lead =
+        kLeadOpcodes[rng.range(static_cast<std::uint32_t>(
+            sizeof(kLeadOpcodes) / sizeof(kLeadOpcodes[0])))];
+    Out += hexByte(Lead);
+    for (unsigned I = 1; I < Count; ++I) {
+        std::uint8_t B = static_cast<std::uint8_t>(rng.next());
+        if (I == 1 && Lead == 0x0f)
+            B = static_cast<std::uint8_t>(0x80u + rng.range(16u));
+        Out += ",";
+        Out += hexByte(B);
+    }
+    return Out;
+}
+
+std::uint32_t randomAArch64DeadWord(ir::IRRandom &rng) {
+    // Emit seed-randomized valid-looking AArch64 encodings (B / MOVZ / EOR /
+    // ADD imm) in dead unreachable bytes behind an unconditional branch.
+    switch (rng.range(4u)) {
+    case 0u:
+        return 0x14000000u | (1u + rng.range(0x03FFFFFEu)); // b <rand>
+    case 1u:
+        return 0xD2800000u | (rng.range(0xFFFFu) << 5) |
+               rng.range(28u); // movz xN, #imm
+    case 2u:
+        return 0x91000000u | (rng.range(0xFFFu) << 10) | (rng.range(28u) << 5) |
+               rng.range(28u); // add xD, xN, #imm
+    default:
+        return 0xCA000000u | (rng.range(28u) << 16) | (rng.range(28u) << 5) |
+               rng.range(28u); // eor xD, xN, xM
+    }
+}
+
+std::optional<std::pair<std::string, std::string>>
+antiDisasmHopAsm(const Triple &TT, ir::IRRandom &rng) {
     switch (TT.getArch()) {
-    case Triple::x86_64:
-        // Recover the target address RIP-relatively rather than with the
-        // classic callq/popq PC trick: on SysV x86_64 the callq writes a return
-        // address to -8(%rsp), inside the 128-byte red zone the compiler may be
-        // using for leaf-function allocas/spills.  The inline asm is opaque, so
-        // LLVM cannot see that stack write, and it silently corrupts live
-        // red-zone slots.  `leaq 1f(%rip), %rax` computes the same address with
-        // no stack access; the indirect jmp + junk bytes still break linear
-        // disassembly (#59).
-        return std::pair<StringRef, StringRef>{
-            "leaq 1f(%rip), %rax\n\t"
-            "jmpq *%rax\n\t"
-            ".byte 0xe9,0x13,0x37,0x00,0x00\n\t"
-            ".byte 0x0f,0x85\n"
-            "1:\n\t"
-            ".byte 0x90,0x90,0xeb,0x04\n\t"
-            ".byte 0xc3,0x90,0x0f,0x0b\n"
-            "2:",
-            "~{rax},~{dirflag},~{fpsr},~{flags},~{memory}"};
-    case Triple::x86:
-        return std::pair<StringRef, StringRef>{
-            "calll 0f\n"
-            "0:\n\t"
-            "popl %eax\n\t"
-            "leal 1f-0b(%eax), %eax\n\t"
-            "jmp *%eax\n\t"
-            ".byte 0xe9,0x13,0x37,0x00,0x00\n\t"
-            ".byte 0x0f,0x85\n"
-            "1:\n\t"
-            ".byte 0x90,0x90,0xeb,0x04\n\t"
-            ".byte 0xc3,0x90,0x0f,0x0b\n"
-            "2:",
-            "~{eax},~{dirflag},~{fpsr},~{flags},~{memory}"};
+    case Triple::x86_64: {
+        // Recover the target address RIP-relatively (red-zone safe, #59) using
+        // a seed-selected scratch register and randomized dead-byte payload.
+        static constexpr const char *kRegs[] = {"rax", "rcx", "r10", "r11"};
+        const char *Reg = kRegs[rng.range(4u)];
+        const unsigned Dead1 = 5u + rng.range(5u);
+        const unsigned Dead2 = 3u + rng.range(5u);
+        std::string Asm;
+        Asm += "leaq 1f(%rip), %";
+        Asm += Reg;
+        Asm += "\n\tjmpq *%";
+        Asm += Reg;
+        Asm += "\n\t";
+        Asm += randomX86DeadBytes(rng, Dead1);
+        Asm += "\n1:\n\tjmp 2f\n\t";
+        Asm += randomX86DeadBytes(rng, Dead2);
+        Asm += "\n2:";
+        std::string Clobber = "~{";
+        Clobber += Reg;
+        Clobber += "},~{dirflag},~{fpsr},~{flags},~{memory}";
+        return std::pair<std::string, std::string>{std::move(Asm),
+                                                   std::move(Clobber)};
+    }
+    case Triple::x86: {
+        static constexpr const char *kRegs[] = {"eax", "ecx", "edx"};
+        const char *Reg = kRegs[rng.range(3u)];
+        const unsigned Dead1 = 5u + rng.range(5u);
+        const unsigned Dead2 = 3u + rng.range(5u);
+        std::string Asm;
+        Asm += "calll 0f\n0:\n\tpopl %";
+        Asm += Reg;
+        Asm += "\n\tleal 1f-0b(%";
+        Asm += Reg;
+        Asm += "), %";
+        Asm += Reg;
+        Asm += "\n\tjmp *%";
+        Asm += Reg;
+        Asm += "\n\t";
+        Asm += randomX86DeadBytes(rng, Dead1);
+        Asm += "\n1:\n\tjmp 2f\n\t";
+        Asm += randomX86DeadBytes(rng, Dead2);
+        Asm += "\n2:";
+        std::string Clobber = "~{";
+        Clobber += Reg;
+        Clobber += "},~{dirflag},~{fpsr},~{flags},~{memory}";
+        return std::pair<std::string, std::string>{std::move(Asm),
+                                                   std::move(Clobber)};
+    }
     case Triple::aarch64:
-    case Triple::aarch64_be:
-        return std::pair<StringRef, StringRef>{
-            "adr x16, 0f\n\t"
-            "br x16\n\t"
-            ".inst 0x14000003\n\t"
-            ".inst 0xd4200000\n\t"
-            ".inst 0xd65f03c0\n\t"
-            ".inst 0xd503201f\n"
-            "0:",
-            "~{x16},~{memory}"};
+    case Triple::aarch64_be: {
+        const char *Reg = rng.chance(50) ? "x16" : "x17";
+        const unsigned Words = 3u + rng.range(4u);
+        std::string Asm;
+        Asm += "adr ";
+        Asm += Reg;
+        Asm += ", 0f\n\tbr ";
+        Asm += Reg;
+        Asm += "\n\t";
+        for (unsigned I = 0; I < Words; ++I) {
+            Asm += ".inst ";
+            Asm += hexWord32(randomAArch64DeadWord(rng));
+            Asm += (I + 1 < Words) ? "\n\t" : "\n";
+        }
+        Asm += "0:";
+        std::string Clobber = "~{";
+        Clobber += Reg;
+        Clobber += "},~{memory}";
+        return std::pair<std::string, std::string>{std::move(Asm),
+                                                   std::move(Clobber)};
+    }
     default:
         return std::nullopt;
     }
 }
 
-void emitAntiDisasmHop(Builder &B, const Triple &TT) {
-    auto Asm = antiDisasmHopAsm(TT);
+void emitAntiDisasmHop(Builder &B, const Triple &TT, ir::IRRandom &rng) {
+    auto Asm = antiDisasmHopAsm(TT, rng);
     if (!Asm)
         return;
     auto *FTy = FunctionType::get(Type::getVoidTy(B.getContext()), false);
@@ -398,69 +500,52 @@ void rewriteSite(Function &F, BasicBlock *Body, Instruction &HeadTerm,
     Value *Target =
         HeadBuilder.CreateLoad(PointerType::get(F.getContext(), 0), Slot,
                                "morok.micro.target");
-    emitAntiDisasmHop(HeadBuilder, Triple(F.getParent()->getTargetTriple()));
+    emitAntiDisasmHop(HeadBuilder, Triple(F.getParent()->getTargetTriple()),
+                      rng);
     auto *IB =
         HeadBuilder.CreateIndirectBr(Target, static_cast<unsigned>(Dests.size()));
     for (BasicBlock *Dest : Dests)
         IB->addDestination(Dest);
 }
 
-std::optional<std::pair<StringRef, StringRef>>
-analysisBaitAsm(const Triple &TT) {
+std::optional<std::pair<std::string, std::string>>
+analysisBaitAsm(const Triple &TT, ir::IRRandom &rng) {
     switch (TT.getArch()) {
     case Triple::x86_64:
-        return std::pair<StringRef, StringRef>{
-            "jmp 1f\n\t"
-            ".byte 0xe9,0x44,0x33,0x22,0x11\n\t"
-            ".byte 0x0f,0x85\n"
-            "1:\n\t"
-            ".byte 0x90,0x90\n\t"
-            "jmp 0f\n\t"
-            ".byte 0xc3,0x90,0x0f,0x0b\n\t"
-            ".byte 0xf3,0x0f,0x1e,0xfa\n\t"
-            ".byte 0x55,0x48,0x89,0xe5\n\t"
-            ".byte 0x5d,0xc3\n\t"
-            ".byte 0x0f,0x1f,0x44,0x00,0x00\n"
-            "0:",
-            "~{dirflag},~{fpsr},~{flags},~{memory}"};
-    case Triple::x86:
-        return std::pair<StringRef, StringRef>{
-            "jmp 1f\n\t"
-            ".byte 0xe9,0x44,0x33,0x22,0x11\n\t"
-            ".byte 0x0f,0x85\n"
-            "1:\n\t"
-            ".byte 0x90,0x90\n\t"
-            "jmp 0f\n\t"
-            ".byte 0xc3,0x90,0x0f,0x0b\n\t"
-            ".byte 0xf3,0x0f,0x1e,0xfb\n\t"
-            ".byte 0x55,0x89,0xe5\n\t"
-            ".byte 0x5d,0xc3\n"
-            "0:",
-            "~{dirflag},~{fpsr},~{flags},~{memory}"};
+    case Triple::x86: {
+        const unsigned Dead1 = 5u + rng.range(5u);
+        const unsigned Dead2 = 8u + rng.range(8u);
+        std::string Asm;
+        Asm += "jmp 1f\n\t";
+        Asm += randomX86DeadBytes(rng, Dead1);
+        Asm += "\n1:\n\tjmp 0f\n\t";
+        Asm += randomX86DeadBytes(rng, Dead2);
+        Asm += "\n0:";
+        return std::pair<std::string, std::string>{
+            std::move(Asm), "~{dirflag},~{fpsr},~{flags},~{memory}"};
+    }
     case Triple::aarch64:
-    case Triple::aarch64_be:
-        return std::pair<StringRef, StringRef>{
-            "b 0f\n\t"
-            ".inst 0x14000003\n\t"
-            ".inst 0xd4200000\n\t"
-            ".inst 0xd65f03c0\n\t"
-            ".inst 0xd503245f\n\t"
-            ".inst 0xa9bf7bfd\n\t"
-            ".inst 0x910003fd\n\t"
-            ".inst 0xa8c17bfd\n\t"
-            ".inst 0xd65f03c0\n"
-            "0:",
-            "~{memory}"};
+    case Triple::aarch64_be: {
+        const unsigned Words = 5u + rng.range(5u);
+        std::string Asm = "b 0f\n\t";
+        for (unsigned I = 0; I < Words; ++I) {
+            Asm += ".inst ";
+            Asm += hexWord32(randomAArch64DeadWord(rng));
+            Asm += (I + 1 < Words) ? "\n\t" : "\n";
+        }
+        Asm += "0:";
+        return std::pair<std::string, std::string>{std::move(Asm), "~{memory}"};
+    }
     default:
         return std::nullopt;
     }
 }
 
-void ensureAnalysisBait(Module &M) {
+void ensureAnalysisBait(Module &M, ir::IRRandom &rng) {
     if (M.getFunction(kAnalysisBaitName))
         return;
 
-    auto Asm = analysisBaitAsm(Triple(M.getTargetTriple()));
+    auto Asm = analysisBaitAsm(Triple(M.getTargetTriple()), rng);
     if (!Asm)
         return;
 
@@ -543,7 +628,7 @@ bool microcodeStressFunction(Function &F, const MicrocodeStressParams &params,
     }
 
     if (Changed) {
-        ensureAnalysisBait(*F.getParent());
+        ensureAnalysisBait(*F.getParent(), rng);
         relaxFunctionEffects(F);
         invalidateDirectCallers(F);
     }

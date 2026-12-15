@@ -178,8 +178,10 @@ TEST_CASE("stackCoalesceFunction emits opaque offset globals and volatile loads"
     // One private encoded-offset global and one volatile decode load per slot.
     CHECK(countGlobals(*M, "morok.stack.off") == kSlots);
     CHECK(countNamedInstructions(*F, "morok.stack.off.enc") == kSlots);
-    // Each encoded offset is XORed back to a plaintext byte offset.
-    CHECK(countOpcode(*M, Instruction::Xor) >= kSlots);
+    // Each encoded offset is decoded (Xor/Add/Sub) back to a plaintext offset.
+    CHECK((countOpcode(*M, Instruction::Xor) +
+           countOpcode(*M, Instruction::Add) +
+           countOpcode(*M, Instruction::Sub)) >= kSlots);
 
     auto *decode =
         dyn_cast_or_null<LoadInst>(findNamedInstruction(*F, "morok.stack.off.enc"));

@@ -77,8 +77,7 @@ constexpr T add(T a, T b, T r1, T r2, int variant) noexcept {
         return detail::narrow<T>((au & bu) + (au | bu));
     case 6:
         return detail::narrow<T>((au ^ bu) + 2u * (au & bu));
-    case 7:
-    case 11: {
+    case 7: {
         const detail::U p = au | bu, q = au & bu;
         const detail::U sx = p ^ q, t = (p & q) << 1;
         return detail::narrow<T>(2u * (sx | t) - (sx ^ t));
@@ -90,9 +89,11 @@ constexpr T add(T a, T b, T r1, T r2, int variant) noexcept {
         return detail::narrow<T>(~((~au) - bu));
     case 10:
         return detail::narrow<T>((((au + r) + (bu + s)) - r) - s);
+    case 11:
+        return detail::narrow<T>(((au | bu) + r) + ((au & bu) - r));
     case 12:
     default:
-        return detail::narrow<T>(0u - ((0u - au) + (0u - bu)));
+        return detail::narrow<T>(2u * (au | bu) - (au ^ bu));
     }
 }
 
@@ -110,12 +111,13 @@ constexpr T sub(T a, T b, T r1, int variant) noexcept {
     case 3:
         return detail::narrow<T>((au & ~bu) - ((~au) & bu));
     case 4:
-    case 7:
         return detail::narrow<T>(2u * (au & ~bu) - (au ^ bu));
     case 5:
         return detail::narrow<T>((au + ~bu) + 1u);
     case 6:
         return detail::narrow<T>(~((~au) + bu));
+    case 7:
+        return detail::narrow<T>((au ^ bu) - 2u * ((~au) & bu));
     case 8:
         return detail::narrow<T>(0u - ((0u - au) + bu));
     case 9:
@@ -140,7 +142,7 @@ constexpr T and_(T a, T b, T r1, int variant) noexcept {
     case 4:
         return detail::narrow<T>(~((~au) | (~bu)));
     case 5:
-        return detail::narrow<T>(~(~(au & bu)));
+        return detail::narrow<T>((au + bu) - (au | bu));
     case 6:
         return detail::narrow<T>((au ^ bu) ^ (au | bu));
     case 7:
@@ -150,7 +152,7 @@ constexpr T and_(T a, T b, T r1, int variant) noexcept {
                                  ((au & ~r) & (bu & ~r)));
     case 9:
     default:
-        return detail::narrow<T>(~((~au) | (~bu)));
+        return detail::narrow<T>((~au | bu) - (~au));
     }
 }
 
@@ -166,14 +168,15 @@ constexpr T or_(T a, T b, T r1, int variant) noexcept {
     case 2:
         return detail::narrow<T>(((au + bu) + 1u) + ~(bu & au));
     case 3:
-        return detail::narrow<T>((au ^ bu) | (au & bu));
+        return detail::narrow<T>((au + bu) - (au & bu));
     case 4:
-    case 7:
-        return detail::narrow<T>(~(~(au | bu)));
+        return detail::narrow<T>((au & ~bu) + bu);
     case 5:
         return detail::narrow<T>(~((~au) & (~bu)));
     case 6:
-        return detail::narrow<T>((au ^ bu) | (au & bu));
+        return detail::narrow<T>((bu & ~au) + au);
+    case 7:
+        return detail::narrow<T>((au ^ bu) + (au & bu));
     case 8:
         return detail::narrow<T>(((au + bu) + r) - (au & bu) - r);
     case 9:
@@ -196,8 +199,9 @@ constexpr T xor_(T a, T b, T r1, T r2, int variant, unsigned width) noexcept {
     case 3:
         return detail::narrow<T>((au ^ r) ^ (bu ^ r));
     case 4:
+        return detail::narrow<T>(2u * (au | bu) - (au + bu));
     case 5:
-        return detail::narrow<T>(au ^ bu);
+        return detail::narrow<T>((au & ~bu) + ((~au) & bu));
     case 6:
         return detail::narrow<T>((au - bu) + 2u * ((~au) & bu));
     case 7:

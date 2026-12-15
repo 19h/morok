@@ -14,6 +14,7 @@
 #include "morok/passes/MutualGuardGraph.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 #include "morok/passes/CodeRegionKdf.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
@@ -55,10 +56,24 @@ struct NodeRuntime {
     Function *checker = nullptr;
     std::uint64_t expected_hash = 0;
     std::uint64_t seed = 0;
+    std::uint64_t seed_salt = 0;
+    std::uint64_t seed_mul = 1;
+    std::uint32_t seed_rot = 17;
+    std::uint64_t exp_mul = 1;
+    std::uint64_t native_mul = 1;
+    std::uint64_t cover_mul = 1;
+    std::uint64_t node_mul = 1;
+    std::uint64_t diff_mul = 1;
+    std::uint32_t exp_rot = 23;
+    std::uint32_t native_rot = 19;
+    std::uint32_t cover_rot = 11;
+    std::uint32_t node_rot = 9;
+    std::uint32_t diff_rot = 13;
 };
 
 struct GraphRuntime {
     Function *diff = nullptr;
+    ir::HashStepRecipe64 hash_recipe{};
     std::vector<NodeRuntime> nodes;
 };
 
@@ -229,16 +244,14 @@ Value *regionPtr(Builder &B, GlobalVariable *Region, Value *Idx) {
 }
 
 Value *nativeHashSeed(Builder &B, Value *RegionHash,
-                      std::uint32_t RegionIndex) {
+                      const NodeRuntime &Covered) {
     auto *I64 = B.getInt64Ty();
-    Value *Rot = rotl64(B, RegionHash, 17u + RegionIndex * 11u,
-                        "morok.mg.code.seed.rot");
-    Value *Salt = ConstantInt::get(I64, 0xd6e8feb86659fd93ULL +
-                                            RegionIndex * 0x100000001b3ULL);
+    Value *Rot =
+        rotl64(B, RegionHash, Covered.seed_rot, "morok.mg.code.seed.rot");
+    Value *Salt = ConstantInt::get(I64, Covered.seed_salt);
     Value *Mul = B.CreateMul(
         B.CreateXor(RegionHash, Salt, "morok.mg.code.seed.xor"),
-        ConstantInt::get(I64, 0x94d049bb133111ebULL + RegionIndex * 0x9e37ULL),
-        "morok.mg.code.seed.mul");
+        ConstantInt::get(I64, Covered.seed_mul), "morok.mg.code.seed.mul");
     return B.CreateXor(Rot, Mul, "morok.mg.code.seed");
 }
 
@@ -253,7 +266,7 @@ LoadInst *volatileExpectedLoad(Builder &B, GlobalVariable *Expected,
 
 Value *emitCoveredRegionCheck(Module &M, Function *Fn, Function *Target,
                               Builder &B, const NodeRuntime &Covered,
-                              std::uint32_t RegionIndex, bool Peer,
+                              const ir::HashStepRecipe64 &Recipe, bool Peer,
                               Value *Acc, bool FailClosed) {
     LLVMContext &Ctx = M.getContext();
     auto *I8 = Type::getInt8Ty(Ctx);
@@ -283,8 +296,8 @@ Value *emitCoveredRegionCheck(Module &M, Function *Fn, Function *Target,
                                "morok.mg.region.byte");
     Byte->setVolatile(true);
     Byte->setAlignment(Align(1));
-    Value *NextH = code_region_kdf::emitHashStep(LB, H, Byte,
-                                                 "morok.mg.hash");
+    Value *NextH =
+        code_region_kdf::emitHashStep(LB, H, Byte, Recipe, "morok.mg.hash");
     Value *NextI =
         LB.CreateAdd(I, ConstantInt::get(I32, 1), "morok.mg.hash.next");
     I->addIncoming(NextI, Loop);
@@ -294,12 +307,12 @@ Value *emitCoveredRegionCheck(Module &M, Function *Fn, Function *Target,
     LB.CreateCondBr(Done, CodeCheck, Loop);
 
     Builder CB(CodeCheck);
-    Value *CodeSeed = nativeHashSeed(CB, NextH, RegionIndex);
+    Value *CodeSeed = nativeHashSeed(CB, NextH, Covered);
     code_region_kdf::SealedCodeHash CodeHash =
         code_region_kdf::emitSealedCodeHash(
             CB, CodeCheck, CodeLoop, Exit, Target, Covered.code_size, CodeSeed,
-            ConstantInt::get(I64, 0), "morok.mg", "morok.mg.code.final",
-            FailClosed);
+            ConstantInt::get(I64, 0), "morok.mg", "morok.mg.code.final", Recipe,
+            FailClosed, Covered.seed_salt);
 
     Builder XB(Exit);
     PHINode *NativeH = CodeHash.final_hash;
@@ -313,12 +326,12 @@ Value *emitCoveredRegionCheck(Module &M, Function *Fn, Function *Target,
     Value *ExpectedDiff = XB.CreateXor(
         OwnLoaded, ConstantInt::get(I64, Covered.expected_hash),
         Peer ? "morok.mg.peer.expected.diff" : "morok.mg.expected.diff");
-    Value *ExpectedRot = rotl64(XB, ExpectedDiff, 23u + RegionIndex * 5u,
+    Value *ExpectedRot = rotl64(XB, ExpectedDiff, Covered.exp_rot,
                                 Peer ? "morok.mg.peer.expected.diff.rot"
                                      : "morok.mg.expected.diff.rot");
     Value *ExpectedMix = XB.CreateMul(
         XB.CreateXor(ExpectedDiff, ExpectedRot, "morok.mg.expected.diff.mix"),
-        ConstantInt::get(I64, 0xd6e8feb86659fd93ULL + RegionIndex * 0x401u),
+        ConstantInt::get(I64, Covered.exp_mul),
         Peer ? "morok.mg.peer.expected.diff.mul"
              : "morok.mg.expected.diff.mul");
     auto *NativeExpected =
@@ -330,12 +343,12 @@ Value *emitCoveredRegionCheck(Module &M, Function *Fn, Function *Target,
     Value *NativeDiff = XB.CreateXor(NativeH, NativeExpected,
                                      Peer ? "morok.mg.peer.native.diff"
                                           : "morok.mg.native.diff");
-    Value *NativeRot = rotl64(XB, NativeDiff, 19u + RegionIndex * 13u,
+    Value *NativeRot = rotl64(XB, NativeDiff, Covered.native_rot,
                               Peer ? "morok.mg.peer.native.diff.rot"
                                    : "morok.mg.native.diff.rot");
     Value *NativeMix = XB.CreateMul(
         XB.CreateXor(NativeDiff, NativeRot, "morok.mg.native.diff.mix"),
-        ConstantInt::get(I64, 0xbf58476d1ce4e5b9ULL + RegionIndex * 0x211u),
+        ConstantInt::get(I64, Covered.native_mul),
         Peer ? "morok.mg.peer.native.diff.mul" : "morok.mg.native.diff.mul");
     // Fail-safe default zeroes the native term when unsealed so an unsealed
     // build's cover diff still resolves (runs unprotected).  In fail-closed mode
@@ -351,11 +364,10 @@ Value *emitCoveredRegionCheck(Module &M, Function *Fn, Function *Target,
         XB.CreateXor(RegionDiff, ExpectedMix, "morok.mg.node.diff");
     CoverDiff = XB.CreateXor(CoverDiff, NativeMix, "morok.mg.node.diff");
     Value *Rot =
-        rotl64(XB, CoverDiff, 11u + RegionIndex * 7u, "morok.mg.node.diff.rot");
+        rotl64(XB, CoverDiff, Covered.cover_rot, "morok.mg.node.diff.rot");
     Value *Mix = XB.CreateMul(
         XB.CreateXor(CoverDiff, Rot, "morok.mg.node.diff"),
-        ConstantInt::get(I64, 0x9e3779b97f4a7c15ULL + RegionIndex * 0x101u),
-        "morok.mg.node.diff.mul");
+        ConstantInt::get(I64, Covered.cover_mul), "morok.mg.node.diff.mul");
     Value *NextAcc = XB.CreateXor(Acc, Mix, "morok.mg.node.diff");
     B.SetInsertPoint(Exit);
     return NextAcc;
@@ -363,6 +375,7 @@ Value *emitCoveredRegionCheck(Module &M, Function *Fn, Function *Target,
 
 Function *createNodeFunction(Module &M, Function &Target, StringRef Suffix,
                              std::uint32_t Index, ArrayRef<NodeRuntime> Nodes,
+                             const ir::HashStepRecipe64 &Recipe,
                              bool FailClosed) {
     LLVMContext &Ctx = M.getContext();
     auto *I64 = Type::getInt64Ty(Ctx);
@@ -378,13 +391,13 @@ Function *createNodeFunction(Module &M, Function &Target, StringRef Suffix,
     Value *Acc = ConstantInt::get(I64, 0);
     for (std::uint32_t RegionIndex : coveredRegionIndices(Index, Count)) {
         Acc = emitCoveredRegionCheck(M, Fn, &Target, B, Nodes[RegionIndex],
-                                     RegionIndex, RegionIndex != Index, Acc,
+                                     Recipe, RegionIndex != Index, Acc,
                                      FailClosed);
     }
-    Value *Rot = rotl64(B, Acc, 9u + Index * 7u, "morok.mg.node.diff.rot");
-    Value *Mul = B.CreateMul(
-        Acc, ConstantInt::get(I64, 0x9e3779b97f4a7c15ULL + Index * 0x101u),
-        "morok.mg.node.diff.mul");
+    Value *Rot =
+        rotl64(B, Acc, Nodes[Index].node_rot, "morok.mg.node.diff.rot");
+    Value *Mul = B.CreateMul(Acc, ConstantInt::get(I64, Nodes[Index].node_mul),
+                             "morok.mg.node.diff.mul");
     B.CreateRet(B.CreateXor(Mul, Rot, "morok.mg.node.diff"));
     return Fn;
 }
@@ -406,11 +419,10 @@ Function *createDiffFunction(Module &M, StringRef Suffix,
         Function *Node = Nodes[I].checker;
         Value *D = B.CreateCall(Node->getFunctionType(), Node, {},
                                 "morok.mg.node.call");
-        Value *Rot = rotl64(B, D, 13u + I * 5u, "morok.mg.diff.rot");
+        Value *Rot = rotl64(B, D, Nodes[I].diff_rot, "morok.mg.diff.rot");
         Value *Mix = B.CreateXor(D, Rot, "morok.mg.diff");
-        Mix = B.CreateMul(
-            Mix, ConstantInt::get(I64, 0xbf58476d1ce4e5b9ULL + I * 0x211u),
-            "morok.mg.diff");
+        Mix = B.CreateMul(Mix, ConstantInt::get(I64, Nodes[I].diff_mul),
+                          "morok.mg.diff");
         Acc = B.CreateXor(Acc, Mix, "morok.mg.diff");
     }
     B.CreateRet(Acc);
@@ -420,31 +432,37 @@ Function *createDiffFunction(Module &M, StringRef Suffix,
 GlobalVariable *createPostlinkManifest(Module &M, Function &Target,
                                        StringRef Suffix,
                                        ArrayRef<NodeRuntime> Nodes,
+                                       const ir::HashStepRecipe64 &Recipe,
                                        std::uint32_t RegionSize,
                                        std::uint32_t CoverageDepth) {
     LLVMContext &Ctx = M.getContext();
     auto *I32 = Type::getInt32Ty(Ctx);
     auto *I64 = Type::getInt64Ty(Ctx);
     auto *PtrTy = PointerType::getUnqual(Ctx);
-    auto *NodeTy =
-        StructType::get(Ctx, {PtrTy, PtrTy, PtrTy, PtrTy, PtrTy, I64, I64});
+    auto *NodeTy = StructType::get(
+        Ctx, {PtrTy, PtrTy, PtrTy, PtrTy, PtrTy, I64, I64, I32, I32});
     SmallVector<Constant *, 16> NodeRecords;
     NodeRecords.reserve(Nodes.size());
-    auto *Scrubbed = ConstantInt::get(I64, 0);
     for (const NodeRuntime &Node : Nodes) {
-        // The retained manifest is a layout contract, not a recompute oracle.
-        // Keep live seeds and baked hashes only in the checker code/globals.
+        // Carry per-node native-seed params for the post-link sealer; the
+        // sealer scrubs them to zero after sealing.
         NodeRecords.push_back(ConstantStruct::get(
-            NodeTy, {Node.region, Node.expected, &Target, Node.code_size,
-                     Node.native_expected, Scrubbed, Scrubbed}));
+            NodeTy,
+            {Node.region, Node.expected, &Target, Node.code_size,
+             Node.native_expected, ConstantInt::get(I64, Node.seed_salt),
+             ConstantInt::get(I64, Node.seed_mul),
+             ConstantInt::get(I32, Node.seed_rot), ConstantInt::get(I32, 0)}));
     }
     auto *NodesTy = ArrayType::get(NodeTy, NodeRecords.size());
-    auto *ManifestTy = StructType::get(Ctx, {I64, I32, I32, I32, I32, NodesTy});
+    auto *ManifestTy = StructType::get(
+        Ctx, {I64, I32, I32, I32, I32, I64, I64, I32, I32, NodesTy});
     auto *Init = ConstantStruct::get(
         ManifestTy,
-        {ConstantInt::get(I64, kPostlinkMagic), ConstantInt::get(I32, 3),
+        {ConstantInt::get(I64, kPostlinkMagic), ConstantInt::get(I32, 4),
          ConstantInt::get(I32, Nodes.size()), ConstantInt::get(I32, RegionSize),
          ConstantInt::get(I32, CoverageDepth),
+         ConstantInt::get(I64, Recipe.mul0), ConstantInt::get(I64, Recipe.mul1),
+         ConstantInt::get(I32, Recipe.packParams()), ConstantInt::get(I32, 0),
          ConstantArray::get(NodesTy, NodeRecords)});
     auto *Manifest = new GlobalVariable(
         M, ManifestTy, /*isConstant=*/true, GlobalValue::PrivateLinkage, Init,
@@ -464,13 +482,28 @@ GraphRuntime createGraph(Function &F, const MutualGuardGraphParams &Params,
         std::clamp<std::uint32_t>(Params.region_bytes, 8, 1024);
 
     GraphRuntime G;
+    G.hash_recipe = ir::HashStepRecipe64::generate(Rng);
     G.nodes.reserve(Count);
     for (std::uint32_t I = 0; I != Count; ++I) {
         NodeRuntime Node;
         Node.seed = Rng.next();
+        Node.seed_salt = Rng.next();
+        Node.seed_mul = Rng.next() | 1ULL;
+        Node.seed_rot = Rng.range(63);
+        Node.exp_mul = Rng.next() | 1ULL;
+        Node.native_mul = Rng.next() | 1ULL;
+        Node.cover_mul = Rng.next() | 1ULL;
+        Node.node_mul = Rng.next() | 1ULL;
+        Node.diff_mul = Rng.next() | 1ULL;
+        Node.exp_rot = Rng.range(63);
+        Node.native_rot = Rng.range(63);
+        Node.cover_rot = Rng.range(63);
+        Node.node_rot = Rng.range(63);
+        Node.diff_rot = Rng.range(63);
         std::vector<std::uint8_t> Bytes = randomRegion(RegionSize, Rng);
         Node.expected_hash = code_region_kdf::hashBytes(
-            ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()), Node.seed);
+            ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()), Node.seed,
+            G.hash_recipe);
         Node.region = createRegion(
             M, Suffix, I, ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()));
         Node.expected = createExpected(M, Suffix, I, Node.expected_hash);
@@ -482,10 +515,10 @@ GraphRuntime createGraph(Function &F, const MutualGuardGraphParams &Params,
 
     for (std::uint32_t I = 0; I != Count; ++I)
         G.nodes[I].checker = createNodeFunction(
-            M, F, Suffix, I, ArrayRef<NodeRuntime>(G.nodes),
+            M, F, Suffix, I, ArrayRef<NodeRuntime>(G.nodes), G.hash_recipe,
             Params.fail_closed_on_unsealed);
     createPostlinkManifest(M, F, Suffix, ArrayRef<NodeRuntime>(G.nodes),
-                           RegionSize, coverageDepth(Count));
+                           G.hash_recipe, RegionSize, coverageDepth(Count));
     G.diff = createDiffFunction(M, Suffix, ArrayRef<NodeRuntime>(G.nodes));
     return G;
 }

@@ -16,6 +16,7 @@
 #include "morok/passes/DataEntangledFlattening.hpp"
 
 #include "morok/ir/ControlFlowFlattener.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Constants.h"
@@ -180,7 +181,8 @@ Value *mixedToken(IRBuilder<> &B, AllocaInst *StateVar, std::uint32_t CurrentId,
     return Token;
 }
 
-Value *shadowedCancel(IRBuilder<> &B, AllocaInst *Shadow, Value *Token) {
+Value *shadowedCancel(IRBuilder<> &B, Module &M, AllocaInst *Shadow,
+                      Value *Token, ir::IRRandom &rng) {
     auto *I32 = B.getInt32Ty();
     Token = B.CreateFreeze(Token, "entfla.token.freeze");
     Value *Slot0 = shadowSlot(B, Shadow, 0, "entfla.shadow.slot0");
@@ -199,7 +201,10 @@ Value *shadowedCancel(IRBuilder<> &B, AllocaInst *Shadow, Value *Token) {
     auto *Bv = B.CreateLoad(I32, Slot1, "entfla.shadow.b");
     Bv->setVolatile(true);
     Bv->setAlignment(Align(4));
-    return B.CreateXor(A, Bv, "entfla.cancel");
+    Value *Diff = (rng.range(2) == 0) ? B.CreateXor(A, Bv, "entfla.diff")
+                                      : B.CreateSub(A, Bv, "entfla.diff");
+    Value *Oz = ir::emitOpaqueZero(B, M, rng, I32, Token, "entfla.oz");
+    return B.CreateXor(Diff, Oz, "entfla.cancel");
 }
 
 } // namespace
@@ -217,8 +222,16 @@ bool dataEntangledFlattenFunction(Function &F,
             Value *Target = selectedTarget(B, Succ);
             Value *Token =
                 mixedToken(B, StateVar, CurrentId, Succ, params, rng);
-            Value *Cancel = shadowedCancel(B, Shadow, Token);
-            return B.CreateXor(Target, Cancel, "entfla.next");
+            Value *Cancel =
+                shadowedCancel(B, *F.getParent(), Shadow, Token, rng);
+            switch (rng.range(3)) {
+            case 0:
+                return B.CreateXor(Target, Cancel, "entfla.next");
+            case 1:
+                return B.CreateAdd(Target, Cancel, "entfla.next");
+            default:
+                return B.CreateSub(Target, Cancel, "entfla.next");
+            }
         });
 }
 

@@ -107,7 +107,7 @@ bool eligiblePhiIncoming(PHINode &PN, unsigned Incoming) {
 }
 
 std::uint8_t lagrangeBasisAtZero(ArrayRef<core::shamir::Share> Shares,
-                                 std::size_t J) {
+                                 std::size_t J, std::uint8_t Poly) {
     const std::uint8_t Xj = Shares[J].first;
     std::uint8_t Num = 1;
     std::uint8_t Den = 1;
@@ -115,13 +115,39 @@ std::uint8_t lagrangeBasisAtZero(ArrayRef<core::shamir::Share> Shares,
         if (M == J)
             continue;
         const std::uint8_t Xm = Shares[M].first;
-        Num = core::gf8::mul(Num, Xm);
-        Den = core::gf8::mul(Den, static_cast<std::uint8_t>(Xj ^ Xm));
+        Num = core::gf8::mul(Num, Xm, Poly);
+        Den = core::gf8::mul(Den, static_cast<std::uint8_t>(Xj ^ Xm), Poly);
     }
-    return core::gf8::mul(Num, core::gf8::inv(Den));
+    return core::gf8::mul(Num, core::gf8::inv(Den, Poly), Poly);
 }
 
-Function *getOrCreateGf8Mul(Module &M) {
+std::uint8_t getOrSelectModulePoly(Module &M, ir::IRRandom &Rng) {
+    LLVMContext &Ctx = M.getContext();
+    auto *I8 = Type::getInt8Ty(Ctx);
+    if (NamedMDNode *NMD = M.getNamedMetadata("morok.shamir.poly")) {
+        if (NMD->getNumOperands() > 0) {
+            if (auto *Tuple = NMD->getOperand(0);
+                Tuple && Tuple->getNumOperands() > 0) {
+                if (auto *CAM =
+                        dyn_cast<ConstantAsMetadata>(Tuple->getOperand(0))) {
+                    if (auto *CI = dyn_cast<ConstantInt>(CAM->getValue()))
+                        return static_cast<std::uint8_t>(CI->getZExtValue());
+                }
+            }
+        }
+    }
+    if (M.getFunction("morok.gf8mul"))
+        return core::gf8::kReductionPoly;
+
+    const std::uint8_t Poly = core::gf8::kIrreduciblePolys[Rng.range(
+        static_cast<std::uint32_t>(core::gf8::kIrreduciblePolys.size()))];
+    NamedMDNode *NMD = M.getOrInsertNamedMetadata("morok.shamir.poly");
+    NMD->addOperand(
+        MDTuple::get(Ctx, {ConstantAsMetadata::get(ConstantInt::get(I8, Poly))}));
+    return Poly;
+}
+
+Function *getOrCreateGf8Mul(Module &M, std::uint8_t Poly, ir::IRRandom &Rng) {
     if (Function *Existing = M.getFunction("morok.gf8mul"))
         return Existing;
 
@@ -133,26 +159,36 @@ Function *getOrCreateGf8Mul(Module &M) {
     F->addFnAttr(Attribute::AlwaysInline);
     F->setDSOLocal(true);
 
+    const bool UseArithMask = Rng.chance(50);
     BasicBlock *BB = BasicBlock::Create(Ctx, "entry", F);
     Builder B(BB);
     Value *A = F->getArg(0);
     Value *Bv = F->getArg(1);
     Value *Zero = ConstantInt::get(I8, 0);
+    Value *PolyV = ConstantInt::get(I8, Poly);
     Value *R = Zero;
     for (int I = 0; I < 8; ++I) {
-        Value *BitSet =
-            B.CreateICmpNE(B.CreateAnd(Bv, ConstantInt::get(I8, 1)), Zero);
-        R = B.CreateXor(R, B.CreateSelect(BitSet, A, Zero),
-                        "morok.gf8mul.acc");
-        Value *HiSet =
-            B.CreateICmpNE(B.CreateAnd(A, ConstantInt::get(I8, 0x80)), Zero);
-        Value *Shifted = B.CreateShl(A, ConstantInt::get(I8, 1));
-        A = B.CreateXor(
-            Shifted,
-            B.CreateSelect(HiSet,
-                           ConstantInt::get(I8, core::gf8::kReductionPoly),
-                           Zero),
-            "morok.gf8mul.xtime");
+        if (UseArithMask) {
+            Value *Bit = B.CreateAnd(Bv, ConstantInt::get(I8, 1));
+            Value *Mask = B.CreateSub(Zero, Bit);
+            R = B.CreateXor(R, B.CreateAnd(A, Mask), "morok.gf8mul.acc");
+            Value *Hi = B.CreateLShr(A, ConstantInt::get(I8, 7));
+            Value *HiMask = B.CreateSub(Zero, Hi);
+            Value *Shifted = B.CreateShl(A, ConstantInt::get(I8, 1));
+            A = B.CreateXor(Shifted, B.CreateAnd(PolyV, HiMask),
+                            "morok.gf8mul.xtime");
+        } else {
+            Value *BitSet =
+                B.CreateICmpNE(B.CreateAnd(Bv, ConstantInt::get(I8, 1)), Zero);
+            R = B.CreateXor(R, B.CreateSelect(BitSet, A, Zero),
+                            "morok.gf8mul.acc");
+            Value *HiSet =
+                B.CreateICmpNE(B.CreateAnd(A, ConstantInt::get(I8, 0x80)),
+                               Zero);
+            Value *Shifted = B.CreateShl(A, ConstantInt::get(I8, 1));
+            A = B.CreateXor(Shifted, B.CreateSelect(HiSet, PolyV, Zero),
+                            "morok.gf8mul.xtime");
+        }
         Bv = B.CreateLShr(Bv, ConstantInt::get(I8, 1));
     }
     B.CreateRet(R);
@@ -205,9 +241,12 @@ Value *loadCell(Builder &B, GlobalVariable *GV) {
 }
 
 Value *reconstructByte(Function &F, Module &M, Builder &B, Function *Gf8Mul,
-                       std::uint8_t Secret, std::uint32_t Threshold,
-                       std::uint32_t Shares, ir::IRRandom &Rng) {
-    auto AllShares = core::shamir::split(Secret, Threshold, Shares, Rng.engine());
+                       std::uint8_t Poly, std::uint8_t Secret,
+                       std::uint32_t Threshold, std::uint32_t Shares,
+                       ir::IRRandom &Rng) {
+    auto AllShares = core::shamir::split(Secret, Threshold, Shares,
+                                         Rng.engine(), Poly,
+                                         /*randomizeCoords=*/true);
     const std::uint32_t K =
         std::min<std::uint32_t>(Threshold, static_cast<std::uint32_t>(
                                                AllShares.size()));
@@ -219,7 +258,7 @@ Value *reconstructByte(Function &F, Module &M, Builder &B, Function *Gf8Mul,
     for (std::uint32_t I = 0; I < K; ++I) {
         GlobalVariable *Cell = depositShare(F, M, Used[I].second);
         Value *Share = loadCell(B, Cell);
-        const std::uint8_t Basis = lagrangeBasisAtZero(Used, I);
+        const std::uint8_t Basis = lagrangeBasisAtZero(Used, I, Poly);
         Value *Term = B.CreateCall(Gf8Mul->getFunctionType(), Gf8Mul,
                                    {Share, ConstantInt::get(B.getInt8Ty(),
                                                             Basis)},
@@ -266,13 +305,14 @@ Value *reconstructConstant(Module &M, Instruction &User, Constant *C,
                               : IntegerType::get(M.getContext(), Bytes * 8u);
 
     Builder B(&User);
-    Function *Gf8Mul = getOrCreateGf8Mul(M);
+    const std::uint8_t Poly = getOrSelectModulePoly(M, Rng);
+    Function *Gf8Mul = getOrCreateGf8Mul(M, Poly, Rng);
     Value *Wide = nullptr;
     for (unsigned Byte = 0; Byte < Bytes; ++Byte) {
         const auto Secret =
             static_cast<std::uint8_t>((Enc->raw >> (Byte * 8u)) & 0xFFu);
         Value *Part8 =
-            reconstructByte(*User.getFunction(), M, B, Gf8Mul, Secret,
+            reconstructByte(*User.getFunction(), M, B, Gf8Mul, Poly, Secret,
                             Threshold, Shares, Rng);
         Value *Part = Bytes == 1 ? Part8
                                  : B.CreateZExt(Part8, WorkTy,

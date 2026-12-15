@@ -6,6 +6,8 @@
 
 #include "morok/passes/TracerAttestation.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "morok/passes/RuntimeSeal.hpp"
 #include "morok/runtime/PlatformRuntime.hpp"
 
@@ -103,16 +105,7 @@ Value *mix64(IRBuilderBase &B, Value *X, std::uint64_t Salt,
              const Twine &Name) {
     auto *I64 = B.getInt64Ty();
     X = B.CreateAdd(X, ConstantInt::get(I64, Salt), Name + ".add");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 23)),
-                    Name + ".fold23");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xD6E8FEB86659FD93ULL),
-                    Name + ".mul0");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 41)),
-                    Name + ".fold41");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xA24BAED4963EE407ULL),
-                    Name + ".mul1");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 31)),
-                       Name + ".fold31");
+    return ir::MixRecipe64::fromSeed(Salt).emit(B, X, Name);
 }
 
 void addHelperAttrs(Function &F, bool VirtualizeHelpers) {
@@ -205,7 +198,8 @@ void emitChildExit(IRBuilder<> &B, Module &M) {
 void emitShareRound(Module &M, Function &Ctor, IRBuilder<> &B,
                     Function *ShareHelper, GlobalVariable *AntiBuddyPid,
                     bool BindToRuntimeSeal, bool EnableRepair,
-                    std::uint32_t Index, std::uint64_t FoldSalt) {
+                    std::uint32_t Index, std::uint64_t FoldSalt,
+                    ir::IRRandom &Rng) {
     LLVMContext &Ctx = M.getContext();
     auto *I32 = Type::getInt32Ty(Ctx);
     auto *I64 = Type::getInt64Ty(Ctx);
@@ -221,8 +215,10 @@ void emitShareRound(Module &M, Function &Ctor, IRBuilder<> &B,
         B.CreateXor(FallbackSeed,
                     ConstantInt::get(I64, FoldSalt ^ (Index + 1)),
                     "morok.tracer.fail.seed");
-    Value *Fallback = mix64(B, FallbackSeed, 0xF1357AEA2E62A9C5ULL,
-                            "morok.tracer.fail.mix");
+    const std::uint64_t FallbackSalt = Rng.next();
+    const std::uint64_t BadShareSalt = Rng.next();
+    Value *Fallback =
+        mix64(B, FallbackSeed, FallbackSalt, "morok.tracer.fail.mix");
     Fallback = B.CreateOr(Fallback, ConstantInt::get(I64, 1),
                           "morok.tracer.fail.nonzero");
     auto *FallbackStore = B.CreateStore(Fallback, Slot);
@@ -241,8 +237,7 @@ void emitShareRound(Module &M, Function &Ctor, IRBuilder<> &B,
                 ConstantInt::get(I64, FoldSalt ^ (0xA7u + I * 0x31u)),
                 "morok.tracer.repair.fail.seed");
             Value *RepairFallback =
-                mix64(B, RepairSeed,
-                      0xC6BC279692B5CC83ULL ^ (I * 0x9E3779B97F4A7C15ULL),
+                mix64(B, RepairSeed, Rng.next(),
                       "morok.tracer.repair.fail.mix");
             RepairFallback = B.CreateOr(
                 RepairFallback, ConstantInt::get(I64, 1),
@@ -332,8 +327,7 @@ void emitShareRound(Module &M, Function &Ctor, IRBuilder<> &B,
                          "morok.tracer.child.wait");
     Value *WaitOk = AttachedB.CreateICmpEQ(WaitParent, Parent,
                                            "morok.tracer.child.wait.ok");
-    Value *BadShare = mix64(AttachedB, Share,
-                            FoldSalt ^ 0xB6A6F89D4D3C7E21ULL,
+    Value *BadShare = mix64(AttachedB, Share, FoldSalt ^ BadShareSalt,
                             "morok.tracer.child.fail");
     BadShare = AttachedB.CreateOr(BadShare, ConstantInt::get(I64, 1),
                                   "morok.tracer.child.fail.nonzero");
@@ -439,9 +433,7 @@ void emitShareRound(Module &M, Function &Ctor, IRBuilder<> &B,
             for (std::uint32_t I = 0; I < kRepairSites; ++I)
                 runtime_seal::foldWord(
                     FoldB, runtime_seal::kTracerChannel, RepairDiffs[I],
-                    FoldSalt ^ (0xD1B54A32D192ED03ULL +
-                                I * 0x9E3779B97F4A7C15ULL),
-                    "morok.tracer.repair.seal");
+                    FoldSalt ^ Rng.next(), "morok.tracer.repair.seal");
         }
     }
     FoldB.CreateBr(ContBB);
@@ -477,7 +469,7 @@ bool tracerAttestationModule(Module &M, const TracerAttestationParams &Params,
     for (std::uint32_t I = 0; I < ShareCount; ++I)
         emitShareRound(M, *Ctor, B, ShareHelper, AntiBuddyPid,
                        Params.bind_to_runtime_seal, EnableRepair, I,
-                       Rng.next());
+                       Rng.next(), Rng);
     B.CreateRetVoid();
     appendToGlobalCtors(M, Ctor, 0);
     return true;

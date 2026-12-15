@@ -10,6 +10,7 @@
 #include "morok/passes/AntiAnalysis.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 #include "morok/ir/SymbolCloak.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
 #include "morok/runtime/PlatformRuntime.hpp"
@@ -411,19 +412,97 @@ Value *toI64(IRBuilderBase &B, Value *V) {
     return B.CreatePtrToInt(V, i64);
 }
 
+struct AntiAnalysisContext {
+    std::uint64_t saltMask = 0;
+    std::uint64_t softSaltMask = 0;
+    std::uint64_t poisonSaltMask = 0;
+    std::uint64_t poisonMulMask = 0;
+    std::uint64_t gateSaltMask = 0;
+    unsigned foldShiftL = 13;
+    unsigned foldShiftR = 7;
+    unsigned poisonRot = 19;
+    std::uint64_t winHashOffset = 0x517cc1b727220a95ULL;
+    std::uint64_t winHashPrime = 0x1000001b3ULL;
+    unsigned winHashRot = 13;
+    std::uint64_t winHashPostXor = 0;
+    ir::MixRecipe64 vehMixer = ir::MixRecipe64::fromSeed(0x517cc1b727220a95ULL);
+};
+
+thread_local AntiAnalysisContext gAACtx{};
+
+struct ScopedAntiAnalysisContext {
+    AntiAnalysisContext saved;
+
+    ScopedAntiAnalysisContext(Module &M, ir::IRRandom &rng) : saved(gAACtx) {
+        AntiAnalysisContext next;
+        next.saltMask = rng.next();
+        next.softSaltMask = rng.next();
+        next.poisonSaltMask = rng.next();
+        next.poisonMulMask = rng.next();
+        next.gateSaltMask = rng.next();
+        next.foldShiftL = 5u + rng.range(25u);
+        next.foldShiftR = 3u + rng.range(25u);
+        if (next.foldShiftR == next.foldShiftL)
+            next.foldShiftR = (next.foldShiftR % 25u) + 3u;
+        next.poisonRot = 7u + rng.range(51u);
+        next.vehMixer = ir::MixRecipe64::generate(rng);
+
+        // Keep Windows API/module/process hashing key consistent across all
+        // passes run on the same Module, while randomizing it per seed.
+        std::uint64_t winSeed = 0;
+        bool hasWinSeed = false;
+        if (NamedMDNode *nmd = M.getNamedMetadata("morok.aa.hkey")) {
+            if (nmd->getNumOperands() > 0) {
+                if (auto *md = nmd->getOperand(0); md && md->getNumOperands() > 0) {
+                    if (auto *cmd = dyn_cast<ConstantAsMetadata>(md->getOperand(0))) {
+                        if (auto *ci = dyn_cast<ConstantInt>(cmd->getValue())) {
+                            winSeed = ci->getZExtValue();
+                            hasWinSeed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!hasWinSeed) {
+            winSeed = rng.next();
+            if (Triple(M.getTargetTriple()).isOSWindows()) {
+                LLVMContext &ctx = M.getContext();
+                NamedMDNode *nmd = M.getOrInsertNamedMetadata("morok.aa.hkey");
+                nmd->addOperand(MDNode::get(
+                    ctx, ConstantAsMetadata::get(
+                             ConstantInt::get(Type::getInt64Ty(ctx), winSeed))));
+            }
+        }
+        auto hm = ir::MixRecipe64::fromSeed(winSeed);
+        next.winHashOffset = hm.eval(winSeed ^ 0x1ULL);
+        if (next.winHashOffset == 0)
+            next.winHashOffset = 1;
+        next.winHashPrime =
+            hm.eval(winSeed ^ 0x2ULL) | (1ULL << 40) | (1ULL << 8) | 1ULL;
+        next.winHashRot =
+            1u + static_cast<unsigned>(hm.eval(winSeed ^ 0x3ULL) % 31u);
+        next.winHashPostXor = hm.eval(winSeed ^ 0x4ULL);
+
+        gAACtx = next;
+    }
+
+    ~ScopedAntiAnalysisContext() { gAACtx = saved; }
+};
+
 void foldState(IRBuilderBase &B, GlobalVariable *State, Value *V,
                std::uint64_t Salt, const Twine &Name) {
     auto *i64 = B.getInt64Ty();
     auto *old = B.CreateLoad(i64, State, Name + ".old");
     old->setVolatile(true);
 
+    const std::uint64_t effSalt = Salt ^ gAACtx.saltMask;
     Value *wide = toI64(B, V);
-    Value *mixed = B.CreateXor(B.CreateShl(old, ConstantInt::get(i64, 13)),
-                               B.CreateLShr(old, ConstantInt::get(i64, 7)));
-    mixed =
-        B.CreateAdd(mixed, ConstantInt::get(i64, Salt ^ 0x9E3779B97F4A7C15ULL));
-    mixed = B.CreateXor(mixed,
-                        B.CreateMul(wide, ConstantInt::get(i64, Salt | 1ull)));
+    Value *mixed = B.CreateXor(
+        B.CreateShl(old, ConstantInt::get(i64, gAACtx.foldShiftL)),
+        B.CreateLShr(old, ConstantInt::get(i64, gAACtx.foldShiftR)));
+    mixed = B.CreateAdd(mixed, ConstantInt::get(i64, effSalt));
+    mixed = B.CreateXor(
+        mixed, B.CreateMul(wide, ConstantInt::get(i64, effSalt | 1ull)));
 
     auto *st = B.CreateStore(mixed, State);
     st->setVolatile(true);
@@ -431,7 +510,7 @@ void foldState(IRBuilderBase &B, GlobalVariable *State, Value *V,
 
 std::uint64_t scoreEvidenceMask(std::uint64_t Salt) {
     const std::uint64_t Mixed =
-        Salt ^ (Salt >> 19) ^ (Salt >> 37) ^ 0xD1B54A32D192ED03ULL;
+        (Salt ^ gAACtx.softSaltMask) ^ (Salt >> 19) ^ (Salt >> 37);
     return 1ULL << (Mixed & 63ULL);
 }
 
@@ -445,7 +524,7 @@ void foldSoftScore(IRBuilderBase &B, Value *Flag, std::uint64_t Salt,
     runtime_seal::foldWeightedFlag(
         B, runtime_seal::kAntiDebugChannel, Flag, kSoftScoreWeight,
         scoreEvidenceMask(Salt), kSoftScoreThreshold,
-        Salt ^ 0xC6A4A7935BD1E995ULL, Name + ".score");
+        Salt ^ gAACtx.softSaltMask, Name + ".score");
 }
 
 void foldSharedEvidenceScore(IRBuilderBase &B, Value *Flag,
@@ -454,7 +533,7 @@ void foldSharedEvidenceScore(IRBuilderBase &B, Value *Flag,
     runtime_seal::foldWeightedFlag(
         B, runtime_seal::kAntiDebugChannel, Flag, kSoftScoreWeight,
         EvidenceMask ? EvidenceMask : 1ULL, kSoftScoreThreshold,
-        Salt ^ 0xD6E8FEB86659FD93ULL, Name + ".score");
+        Salt ^ gAACtx.softSaltMask ^ 0x1ULL, Name + ".score");
 }
 
 void foldFlag(IRBuilderBase &B, GlobalVariable *State, Value *Flag,
@@ -478,14 +557,17 @@ void foldPoisonFlag(IRBuilderBase &B, Value *Flag, std::uint64_t Salt,
     auto *old = B.CreateLoad(i64, Poison, Name + ".poison.old");
     old->setVolatile(true);
     old->setAlignment(Align(8));
-    Value *rot = B.CreateOr(B.CreateShl(old, ConstantInt::get(i64, 19)),
-                            B.CreateLShr(old, ConstantInt::get(i64, 45)),
-                            Name + ".poison.rot");
+    const unsigned rot = gAACtx.poisonRot;
+    Value *rotVal = B.CreateOr(B.CreateShl(old, ConstantInt::get(i64, rot)),
+                               B.CreateLShr(old, ConstantInt::get(i64, 64 - rot)),
+                               Name + ".poison.rot");
     Value *mixed =
-        B.CreateXor(rot, ConstantInt::get(i64, Salt ^ 0xA24BAED4963EE407ULL),
+        B.CreateXor(rotVal,
+                    ConstantInt::get(i64, Salt ^ gAACtx.poisonSaltMask),
                     Name + ".poison.salt");
     mixed = B.CreateMul(
-        mixed, ConstantInt::get(i64, (Salt ^ 0x9FB21C651E98DF25ULL) | 1ULL),
+        mixed,
+        ConstantInt::get(i64, (Salt ^ gAACtx.poisonMulMask) | 1ULL),
         Name + ".poison.mul");
     Value *next = B.CreateSelect(tripped, mixed, old, Name + ".poison.next");
     auto *st = B.CreateStore(next, Poison);
@@ -687,24 +769,26 @@ GateAccumulator createGateAccumulator(IRBuilderBase &B) {
 void addHardGateSignal(IRBuilderBase &B, GateAccumulator &Gate, Value *Flag,
                        std::uint64_t Weight, std::uint64_t Salt,
                        const Twine &Name) {
-    incrementWeightedGate(B, Gate.hard, Flag, Weight, Salt, Name + ".hard");
+    const std::uint64_t effSalt = Salt ^ gAACtx.gateSaltMask;
+    incrementWeightedGate(B, Gate.hard, Flag, Weight, effSalt, Name + ".hard");
     incrementWeightedGate(B, Gate.clusters, Flag, 1,
-                          Salt ^ 0x9E3779B97F4A7C15ULL, Name + ".cluster");
+                          effSalt ^ gAACtx.saltMask, Name + ".cluster");
 }
 
 void addSoftGateSignal(IRBuilderBase &B, GateAccumulator &Gate, Value *Flag,
                        std::uint64_t Weight, std::uint64_t Salt,
                        const Twine &Name) {
-    incrementWeightedGate(B, Gate.soft, Flag, Weight, Salt, Name + ".soft");
+    const std::uint64_t effSalt = Salt ^ gAACtx.gateSaltMask;
+    incrementWeightedGate(B, Gate.soft, Flag, Weight, effSalt, Name + ".soft");
     incrementWeightedGate(B, Gate.clusters, Flag, 1,
-                          Salt ^ 0xA0761D6478BD642FULL, Name + ".cluster");
+                          effSalt ^ gAACtx.softSaltMask, Name + ".cluster");
 }
 
 void addCoherencePenalty(IRBuilderBase &B, GateAccumulator &Gate, Value *Flag,
                          std::uint64_t Weight, std::uint64_t Salt,
                          const Twine &Name) {
-    incrementWeightedGate(B, Gate.coherence, Flag, Weight, Salt,
-                          Name + ".coherence");
+    incrementWeightedGate(B, Gate.coherence, Flag, Weight,
+                          Salt ^ gAACtx.gateSaltMask, Name + ".coherence");
 }
 
 void addGateCoherencePenalties(IRBuilderBase &B, GateAccumulator &Gate) {
@@ -23040,27 +23124,27 @@ Function *microarchitecturalCanaryProbe(Module &M, GlobalVariable *State,
 }
 
 std::uint64_t fnv1aName(StringRef Name) {
-    constexpr std::uint64_t kOffset = 1469598103934665603ULL;
-    constexpr std::uint64_t kPrime = 1099511628211ULL;
-    std::uint64_t h = kOffset;
+    std::uint64_t h = gAACtx.winHashOffset;
+    const std::uint64_t prime = gAACtx.winHashPrime;
+    const unsigned rot = gAACtx.winHashRot;
     for (unsigned char c : Name.bytes()) {
-        h ^= c;
-        h *= kPrime;
+        h = (h ^ c) * prime;
+        h = (h << rot) | (h >> (64u - rot));
     }
-    return h;
+    return h ^ gAACtx.winHashPostXor;
 }
 
 std::uint64_t fnv1aLowerAsciiName(StringRef Name) {
-    constexpr std::uint64_t kOffset = 1469598103934665603ULL;
-    constexpr std::uint64_t kPrime = 1099511628211ULL;
-    std::uint64_t h = kOffset;
+    std::uint64_t h = gAACtx.winHashOffset;
+    const std::uint64_t prime = gAACtx.winHashPrime;
+    const unsigned rot = gAACtx.winHashRot;
     for (unsigned char c : Name.bytes()) {
         if (c >= 'A' && c <= 'Z')
             c = static_cast<unsigned char>(c + ('a' - 'A'));
-        h ^= c;
-        h *= kPrime;
+        h = (h ^ c) * prime;
+        h = (h << rot) | (h >> (64u - rot));
     }
-    return h;
+    return h ^ gAACtx.winHashPostXor;
 }
 
 std::uint64_t packLowerAsciiToken(StringRef Name) {
@@ -23167,19 +23251,10 @@ Value *windowsVehDispatchKey(IRBuilderBase &B, Module &M,
     Value *stateSeal = B.CreateXor(state, anti, Name + ".state.seal");
     Value *x = B.CreateXor(
         stateSeal,
-        B.CreateAdd(env, ConstantInt::get(i64, 0xA5B3579D4E6F102BULL),
+        B.CreateAdd(env, ConstantInt::get(i64, gAACtx.saltMask | 1ULL),
                     Name + ".env.bias"),
         Name + ".seed");
-    x = B.CreateXor(x, B.CreateShl(x, ConstantInt::get(i64, 11)),
-                    Name + ".fold11");
-    x = B.CreateMul(x, ConstantInt::get(i64, 0xD6E8FEB86659FD93ULL),
-                    Name + ".mul0");
-    x = B.CreateXor(x, B.CreateLShr(x, ConstantInt::get(i64, 31)),
-                    Name + ".fold31");
-    x = B.CreateMul(x, ConstantInt::get(i64, 0x9E3779B97F4A7C15ULL),
-                    Name + ".mul1");
-    x = B.CreateXor(x, B.CreateLShr(x, ConstantInt::get(i64, 27)),
-                    Name + ".fold27");
+    x = gAACtx.vehMixer.emit(B, x, Name + ".mix");
     return B.CreateZExtOrTrunc(x, ip, Name + ".ip");
 }
 
@@ -23271,7 +23346,7 @@ Function *windowsPeHashName(Module &M) {
     auto *idx = LB.CreatePHI(ip, 2, "morok.win.pe.hash.idx");
     auto *acc = LB.CreatePHI(i64, 2, "morok.win.pe.hash.acc");
     idx->addIncoming(ConstantInt::get(ip, 0), entry);
-    acc->addIncoming(ConstantInt::get(i64, 1469598103934665603ULL), entry);
+    acc->addIncoming(ConstantInt::get(i64, gAACtx.winHashOffset), entry);
     LB.CreateCondBr(LB.CreateICmpULT(idx, ConstantInt::get(ip, 256)), bodyBB,
                     retBB);
 
@@ -23284,10 +23359,14 @@ Function *windowsPeHashName(Module &M) {
 
     IRBuilder<> NB(nextBB);
     Value *wide = NB.CreateZExt(ch, i64, "morok.win.pe.hash.wide");
-    Value *nextAcc =
+    Value *stepAcc =
         NB.CreateMul(NB.CreateXor(acc, wide, "morok.win.pe.hash.xor"),
-                     ConstantInt::get(i64, 1099511628211ULL),
-                     "morok.win.pe.hash.next");
+                     ConstantInt::get(i64, gAACtx.winHashPrime),
+                     "morok.win.pe.hash.mul");
+    Value *nextAcc = NB.CreateOr(
+        NB.CreateShl(stepAcc, ConstantInt::get(i64, gAACtx.winHashRot)),
+        NB.CreateLShr(stepAcc, ConstantInt::get(i64, 64u - gAACtx.winHashRot)),
+        "morok.win.pe.hash.next");
     Value *nextIdx =
         NB.CreateAdd(idx, ConstantInt::get(ip, 1), "morok.win.pe.hash.idx.next");
     NB.CreateBr(loopBB);
@@ -23295,7 +23374,8 @@ Function *windowsPeHashName(Module &M) {
     acc->addIncoming(nextAcc, nextBB);
 
     IRBuilder<> RB(retBB);
-    RB.CreateRet(acc);
+    RB.CreateRet(RB.CreateXor(acc, ConstantInt::get(i64, gAACtx.winHashPostXor),
+                              "morok.win.pe.hash.final"));
     return fn;
 }
 
@@ -23344,7 +23424,7 @@ Function *windowsWideNameHash(Module &M) {
     auto *idx = LB.CreatePHI(i32, 2, "morok.win.wide.idx");
     auto *acc = LB.CreatePHI(i64, 2, "morok.win.wide.acc");
     idx->addIncoming(ConstantInt::get(i32, 0), entry);
-    acc->addIncoming(ConstantInt::get(i64, 1469598103934665603ULL), entry);
+    acc->addIncoming(ConstantInt::get(i64, gAACtx.winHashOffset), entry);
     LB.CreateCondBr(LB.CreateICmpULT(idx, limit), bodyBB, retBB);
 
     IRBuilder<> BB(bodyBB);
@@ -23369,10 +23449,14 @@ Function *windowsWideNameHash(Module &M) {
     IRBuilder<> NB(nextBB);
     Value *byte = NB.CreateTrunc(lower, i8, "morok.win.wide.byte");
     Value *wide = NB.CreateZExt(byte, i64, "morok.win.wide.byte.wide");
-    Value *nextAcc =
+    Value *stepAcc =
         NB.CreateMul(NB.CreateXor(acc, wide, "morok.win.wide.xor"),
-                     ConstantInt::get(i64, 1099511628211ULL),
-                     "morok.win.wide.next");
+                     ConstantInt::get(i64, gAACtx.winHashPrime),
+                     "morok.win.wide.mul");
+    Value *nextAcc = NB.CreateOr(
+        NB.CreateShl(stepAcc, ConstantInt::get(i64, gAACtx.winHashRot)),
+        NB.CreateLShr(stepAcc, ConstantInt::get(i64, 64u - gAACtx.winHashRot)),
+        "morok.win.wide.next");
     Value *nextIdx =
         NB.CreateAdd(idx, ConstantInt::get(i32, 1), "morok.win.wide.idx.next");
     NB.CreateBr(loopBB);
@@ -23381,10 +23465,12 @@ Function *windowsWideNameHash(Module &M) {
 
     IRBuilder<> RB(retBB);
     auto *retAcc = RB.CreatePHI(i64, 3, "morok.win.wide.ret");
-    retAcc->addIncoming(ConstantInt::get(i64, 1469598103934665603ULL), entry);
+    retAcc->addIncoming(ConstantInt::get(i64, gAACtx.winHashOffset), entry);
     retAcc->addIncoming(acc, loopBB);
     retAcc->addIncoming(acc, bodyBB);
-    RB.CreateRet(retAcc);
+    RB.CreateRet(RB.CreateXor(retAcc,
+                              ConstantInt::get(i64, gAACtx.winHashPostXor),
+                              "morok.win.wide.final"));
     return fn;
 }
 
@@ -23428,7 +23514,7 @@ Function *windowsAsciiNameHashBounded(Module &M) {
     auto *idx = LB.CreatePHI(i32, 2, "morok.win.ascii.idx");
     auto *acc = LB.CreatePHI(i64, 2, "morok.win.ascii.acc");
     idx->addIncoming(ConstantInt::get(i32, 0), entry);
-    acc->addIncoming(ConstantInt::get(i64, 1469598103934665603ULL), entry);
+    acc->addIncoming(ConstantInt::get(i64, gAACtx.winHashOffset), entry);
     LB.CreateCondBr(LB.CreateICmpULT(idx, limit, "morok.win.ascii.idx.ok"),
                     bodyBB, retBB);
 
@@ -23452,11 +23538,15 @@ Function *windowsAsciiNameHashBounded(Module &M) {
         NB.CreateAdd(wide, ConstantInt::get(i32, 'a' - 'A')),
         wide, "morok.win.ascii.lower");
     Value *byte = NB.CreateTrunc(lower, i8, "morok.win.ascii.byte");
-    Value *nextAcc =
+    Value *stepAcc =
         NB.CreateMul(NB.CreateXor(acc, NB.CreateZExt(byte, i64),
                                   "morok.win.ascii.xor"),
-                     ConstantInt::get(i64, 1099511628211ULL),
-                     "morok.win.ascii.next");
+                     ConstantInt::get(i64, gAACtx.winHashPrime),
+                     "morok.win.ascii.mul");
+    Value *nextAcc = NB.CreateOr(
+        NB.CreateShl(stepAcc, ConstantInt::get(i64, gAACtx.winHashRot)),
+        NB.CreateLShr(stepAcc, ConstantInt::get(i64, 64u - gAACtx.winHashRot)),
+        "morok.win.ascii.next");
     Value *nextIdx =
         NB.CreateAdd(idx, ConstantInt::get(i32, 1), "morok.win.ascii.idx.next");
     NB.CreateBr(loopBB);
@@ -23465,10 +23555,12 @@ Function *windowsAsciiNameHashBounded(Module &M) {
 
     IRBuilder<> RB(retBB);
     auto *retAcc = RB.CreatePHI(i64, 3, "morok.win.ascii.ret");
-    retAcc->addIncoming(ConstantInt::get(i64, 1469598103934665603ULL), entry);
+    retAcc->addIncoming(ConstantInt::get(i64, gAACtx.winHashOffset), entry);
     retAcc->addIncoming(acc, loopBB);
     retAcc->addIncoming(acc, bodyBB);
-    RB.CreateRet(retAcc);
+    RB.CreateRet(RB.CreateXor(retAcc,
+                              ConstantInt::get(i64, gAACtx.winHashPostXor),
+                              "morok.win.ascii.final"));
     return fn;
 }
 
@@ -26921,10 +27013,16 @@ Function *windowsPeFoundationProbe(Module &M, GlobalVariable *State,
                      0x81F36C2D9A4075BEULL,
                      "morok.win.foundation.headers.bad");
 
+    std::string absentExport;
+    const unsigned absentLen = 12u + rng.range(11u);
+    absentExport.reserve(absentLen);
+    for (unsigned k = 0; k < absentLen; ++k) {
+        const std::uint32_t base = (k % 3 == 0) ? 'A' : 'a';
+        absentExport.push_back(static_cast<char>(base + rng.range(26u)));
+    }
     Value *probeExport = B.CreateCall(
         resolver,
-        {imageBase,
-         ConstantInt::get(i64, fnv1aName("MorokAbsentExportCanary"))},
+        {imageBase, ConstantInt::get(i64, fnv1aName(absentExport))},
         "morok.win.foundation.export.probe");
     foldState(B, State, probeExport, rng.next(), "morok.win.foundation.export");
     Value *stubScan = B.CreateCall(scanner, {imagePtr, ConstantInt::getFalse(ctx)},
@@ -31301,8 +31399,9 @@ Function *windowsProcessModuleProbe(Module &M, GlobalVariable *State,
     constexpr std::uint64_t kModuleInfoFileNameOffset = 38;
     constexpr std::uint64_t kModuleInfoPathOffset = 40;
     constexpr std::uint32_t kModuleWalkLimit = 160;
-    constexpr std::uint64_t kProcessNameKey = 0xB947E31C6A852D10ULL;
-    constexpr std::uint64_t kModuleNameKey = 0x6C2F91A7D438B50EULL;
+    const std::uint64_t kProcessNameKey = rng.next();
+    const std::uint64_t kModuleNameKey = rng.next();
+    const std::uint64_t kModuleMixMul = rng.next() | 1ULL;
 
     auto *fn = Function::Create(FunctionType::get(Type::getVoidTy(ctx), false),
                                 GlobalValue::PrivateLinkage,
@@ -31688,8 +31787,7 @@ Function *windowsProcessModuleProbe(Module &M, GlobalVariable *State,
     cast<LoadInst>(oldModuleMix)->setVolatile(true);
     MB.CreateStore(
           MB.CreateXor(MB.CreateMul(oldModuleMix,
-                                    ConstantInt::get(i64,
-                                                     0x9E3779B185EBCA87ULL),
+                                    ConstantInt::get(i64, kModuleMixMul),
                                     "morok.win.procmod.module.mix.mul"),
                        moduleNameHash, "morok.win.procmod.module.mix.next"),
           moduleMix)
@@ -34320,6 +34418,7 @@ void emitWindowsAntiDebug(Module &M, Function *Ctor, GlobalVariable *State,
 
 bool antiDebuggingModule(Module &M, ir::IRRandom &rng, bool AllowSelfTrace,
                          bool DistributionSigned) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     const bool startLiveWatchers = !moduleUsesForkOrSignalApis(M);
 
@@ -34362,6 +34461,7 @@ bool antiDebuggingModule(Module &M) {
 }
 
 bool timingOracleModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     Function *ctor = makeCtorShell(M, "morok.timing");
     antiDebugSeal(M, rng);
@@ -34376,6 +34476,7 @@ bool timingOracleModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool schedulerStepOracleModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     if (!schedulerStepTargetSupported(M, tt))
         return false;
@@ -34394,6 +34495,7 @@ bool schedulerStepOracleModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool trapOracleModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     if (tt.isOSWindows()) {
         const bool x86 = tt.getArch() == Triple::x86;
@@ -34521,6 +34623,7 @@ bool trapOracleModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool pageFaultTlbOracleModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = pageFaultTlbState(M, rng);
@@ -34537,6 +34640,7 @@ bool pageFaultTlbOracleModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool cacheTimingOracleModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     if (intPtrTy(M)->getBitWidth() != 64)
         return false;
@@ -34567,6 +34671,7 @@ bool cacheTimingOracleModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool microarchitecturalCanaryModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = microCanaryState(M, rng);
@@ -34584,6 +34689,7 @@ bool microarchitecturalCanaryModule(Module &M, ir::IRRandom &rng) {
 
 bool antiHookingModule(Module &M, ir::IRRandom &rng,
                        bool staticLinkExpected) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     LLVMContext &ctx = M.getContext();
     auto *i32 = Type::getInt32Ty(ctx);
@@ -35089,6 +35195,7 @@ bool antiClassDumpModule(Module &M) {
 }
 
 bool windowsPeFoundationModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35105,6 +35212,7 @@ bool windowsPeFoundationModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsPebHeapDebugModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35122,6 +35230,7 @@ bool windowsPebHeapDebugModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsDebugObjectModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35139,6 +35248,7 @@ bool windowsDebugObjectModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsThreadHideModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35156,6 +35266,7 @@ bool windowsThreadHideModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsAntiAttachModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35172,6 +35283,7 @@ bool windowsAntiAttachModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsKernelDebuggerModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35188,6 +35300,7 @@ bool windowsKernelDebuggerModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsSyscallsModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35204,6 +35317,7 @@ bool windowsSyscallsModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsProcessModulesModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35220,6 +35334,7 @@ bool windowsProcessModulesModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsUnhookModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35236,6 +35351,7 @@ bool windowsUnhookModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsVehAuditModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     antiDebugSeal(M, rng);
     GlobalVariable *state = windowsPeState(M, rng);
@@ -35252,6 +35368,7 @@ bool windowsVehAuditModule(Module &M, ir::IRRandom &rng) {
 }
 
 bool windowsProcessMitigationsModule(Module &M, ir::IRRandom &rng) {
+    ScopedAntiAnalysisContext aaScope(M, rng);
     const Triple tt(M.getTargetTriple());
     GlobalVariable *state = windowsPeState(M, rng);
     Function *probe = windowsProcessMitigationsProbe(M, state, rng, tt);

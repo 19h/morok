@@ -12,6 +12,7 @@
 #include "morok/passes/MqGate.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "morok/core/MqGf2.hpp"
 
@@ -227,12 +228,15 @@ void emitSystemGlobal(Module &M, const core::mq::Gate &Gate) {
     GV->setAlignment(Align(1));
 }
 
-SmallVector<Value *, 64> buildGateInputs(IRBuilder<NoFolder> &B,
+SmallVector<Value *, 64> buildGateInputs(IRBuilder<NoFolder> &B, Module &M,
                                          AllocaInst *Scratch,
                                          ArrayRef<std::uint8_t> Planted,
-                                         ArrayRef<Value *> Sources) {
+                                         ArrayRef<Value *> Sources,
+                                         ir::IRRandom &Rng) {
     SmallVector<Value *, 64> Bits;
     Bits.reserve(Planted.size());
+    Value *SharedOz =
+        ir::emitOpaqueZero(B, M, Rng, B.getInt8Ty(), nullptr, "morok.mqz");
     for (unsigned I = 0; I < Planted.size(); ++I) {
         Value *Source = Sources[I % Sources.size()];
         Value *InputBit = extractSourceBit(B, Source, I);
@@ -247,7 +251,10 @@ SmallVector<Value *, 64> buildGateInputs(IRBuilder<NoFolder> &B,
         auto *C = B.CreateLoad(B.getInt8Ty(), Ptr, "morok.mq.scratch.load");
         C->setVolatile(true);
         C->setAlignment(Align(1));
-        Value *Zero = B.CreateXor(A, C, "morok.mq.input.zero");
+        Value *Diff = (Rng.range(2) == 0)
+                          ? B.CreateXor(A, C, "morok.mq.input.diff")
+                          : B.CreateSub(A, C, "morok.mq.input.diff");
+        Value *Zero = B.CreateXor(Diff, SharedOz, "morok.mq.input.zero");
         Value *PlantedBit =
             B.CreateXor(Zero, ConstantInt::get(B.getInt8Ty(), Planted[I] & 1u),
                         "morok.mq.input.planted");
@@ -334,7 +341,7 @@ bool transformBranch(CondBrInst &BI, const MqGateParams &Params,
 
     IRBuilder<NoFolder> HB(&BI);
     SmallVector<Value *, 64> Bits =
-        buildGateInputs(HB, Scratch, Planted, Sources);
+        buildGateInputs(HB, M, Scratch, Planted, Sources, Rng);
     if (Bits.size() != Vars) {
         Fail->eraseFromParent();
         Cont->eraseFromParent();
@@ -342,7 +349,12 @@ bool transformBranch(CondBrInst &BI, const MqGateParams &Params,
     }
     emitSystemGlobal(M, Gate);
     Value *Open = emitGate(HB, Gate, Bits);
-    HB.CreateCondBr(Open, Cont, Fail);
+    if (Rng.chance(50)) {
+        Value *Closed = HB.CreateNot(Open, "morok.mq.closed");
+        HB.CreateCondBr(Closed, Fail, Cont);
+    } else {
+        HB.CreateCondBr(Open, Cont, Fail);
+    }
     BI.eraseFromParent();
 
     buildFailBlock(Fail, Cont, Scratch, Open);

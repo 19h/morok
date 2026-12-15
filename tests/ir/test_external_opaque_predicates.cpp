@@ -316,12 +316,14 @@ TEST_CASE("externalOpaquePredicatesFunction builds an always-true predicate help
     CHECK(Helper->hasFnAttribute(Attribute::NoInline));
     CHECK(Helper->hasFnAttribute(Attribute::OptimizeNone));
 
-    // The predicate is an equality compare (diff == 0), always true at runtime.
+    // The predicate is an equality/inequality compare against zero (either
+    // branch polarity, always routing to the real continuation at runtime).
     Instruction *Pred = findNamedInstruction(*F, "morok.extop.pred");
     REQUIRE(Pred);
     auto *Cmp = dyn_cast<ICmpInst>(Pred);
     REQUIRE(Cmp);
-    CHECK(Cmp->getPredicate() == CmpInst::ICMP_EQ);
+    CHECK((Cmp->getPredicate() == CmpInst::ICMP_EQ ||
+           Cmp->getPredicate() == CmpInst::ICMP_NE));
     CHECK(instructionHasConstantOperand(Cmp, 0));
     CHECK_FALSE(verifyModule(*M));
 }

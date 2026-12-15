@@ -10,6 +10,7 @@ add_library(morok_ir STATIC
   Annotations.cpp
   InstUtil.cpp
   IRRandom.cpp
+  PolyPrimitives.cpp
   Reg2Mem.cpp
   SymbolCloak.cpp
   ControlFlowFlattener.cpp)

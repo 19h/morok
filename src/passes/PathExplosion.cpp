@@ -13,6 +13,7 @@
 #include "morok/passes/PathExplosion.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -143,11 +144,14 @@ Value *buildInputSeed(IRBuilder<NoFolder> &B, Function &F, ir::IRRandom &rng) {
     return Seed;
 }
 
-Value *buildOpaqueTrue(IRBuilder<NoFolder> &B, GlobalVariable *GV) {
+ir::OpaquePredicate buildOpaqueGuard(IRBuilder<NoFolder> &B, Module &M,
+                                     GlobalVariable *GV, ir::IRRandom &rng) {
     auto *I32 = Type::getInt32Ty(B.getContext());
-    auto *A = B.CreateLoad(I32, GV, /*isVolatile=*/true);
-    auto *Bv = B.CreateLoad(I32, GV, /*isVolatile=*/true);
-    return B.CreateICmpEQ(A, Bv, "morok.path.guard");
+    auto *Live = B.CreateLoad(I32, GV, /*isVolatile=*/true);
+    ir::OpaquePredicate Op = ir::emitOpaquePredicate(
+        B, M, rng, Live, "morok.op.path", 1, /*allowFlipPolarity=*/true);
+    Op.cond->setName("morok.path.guard");
+    return Op;
 }
 
 Value *scratchSlot(IRBuilder<NoFolder> &B, AllocaInst *Scratch, Value *Acc) {
@@ -297,8 +301,12 @@ bool pathExplosionFunction(Function &F, const PathExplosionParams &params,
 
         Instruction *HeadTerm = Head->getTerminator();
         IRBuilder<NoFolder> B(HeadTerm);
-        Value *Guard = buildOpaqueTrue(B, opaqueGlobal(M, rng));
-        B.CreateCondBr(Guard, Body, DecoyEntry);
+        ir::OpaquePredicate Guard =
+            buildOpaqueGuard(B, M, opaqueGlobal(M, rng), rng);
+        if (Guard.realOnTrue)
+            B.CreateCondBr(Guard.cond, Body, DecoyEntry);
+        else
+            B.CreateCondBr(Guard.cond, DecoyEntry, Body);
         HeadTerm->eraseFromParent();
 
         changed = true;

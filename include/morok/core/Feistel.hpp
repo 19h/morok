@@ -24,33 +24,64 @@
 
 namespace morok::core {
 
-/// Per-round Feistel key material: an odd multiplier and an XOR constant.
+/// Per-round Feistel key material: odd multiplier, XOR constant, and intra-half
+/// left-rotation count (mixing high bits back down into low bits).
 struct FeistelRoundKey {
-    std::uint64_t mult; ///< forced odd → invertible modulo 2^half
-    std::uint64_t xork;
+    std::uint64_t mult = 1; ///< forced odd → invertible modulo 2^half
+    std::uint64_t xork = 0;
+    unsigned rot = 0; ///< left rotation within `half` bits (0..half-1)
 };
 
-/// Keys for the fixed 4-round network.
+/// Keys for a balanced Feistel network (4..8 rounds; defaults to 4).
 struct FeistelKeys {
     static constexpr int kRounds = 4;
-    std::array<FeistelRoundKey, kRounds> rounds{};
+    static constexpr int kMaxRounds = 8;
+    int num_rounds = kRounds;
+    std::array<FeistelRoundKey, kMaxRounds> rounds{};
 };
 
 namespace detail {
 constexpr std::uint64_t lowMask(unsigned bits) noexcept {
     return bits >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << bits) - 1u);
 }
+constexpr std::uint64_t rotlHalf(std::uint64_t v, unsigned half,
+                                 unsigned r) noexcept {
+    const std::uint64_t mask = lowMask(half);
+    v &= mask;
+    if (half <= 1 || r == 0)
+        return v;
+    const unsigned shift = r % half;
+    if (shift == 0)
+        return v;
+    return ((v << shift) | (v >> (half - shift))) & mask;
+}
+constexpr std::uint64_t feistelRoundFn(std::uint64_t x, unsigned half,
+                                       const FeistelRoundKey &rk) noexcept {
+    const std::uint64_t mask = lowMask(half);
+    const std::uint64_t prod = ((x * rk.mult) ^ rk.xork) & mask;
+    return rotlHalf(prod, half, rk.rot);
+}
 } // namespace detail
 
 /// Generate Feistel keys for a value of `bits` width using `gen`.
-/// `bits` must be even and >= 16; each key is masked to the half-width and the
-/// multiplier's low bit is forced set.
-template <BitGenerator G> FeistelKeys makeFeistelKeys(G &gen, unsigned bits) {
-    const std::uint64_t mask = detail::lowMask(bits / 2);
+/// `bits` must be even and >= 16; `numRounds` is clamped to [4, kMaxRounds].
+template <BitGenerator G>
+FeistelKeys makeFeistelKeys(G &gen, unsigned bits,
+                            int numRounds = FeistelKeys::kRounds) {
+    const unsigned half = bits / 2;
+    const std::uint64_t mask = detail::lowMask(half);
+    if (numRounds < FeistelKeys::kRounds)
+        numRounds = FeistelKeys::kRounds;
+    if (numRounds > FeistelKeys::kMaxRounds)
+        numRounds = FeistelKeys::kMaxRounds;
     FeistelKeys keys;
-    for (auto &rk : keys.rounds) {
+    keys.num_rounds = numRounds;
+    for (int i = 0; i < numRounds; ++i) {
+        auto &rk = keys.rounds[static_cast<std::size_t>(i)];
         rk.mult = (gen() | 1u) & mask;
         rk.xork = gen() & mask;
+        rk.rot = half > 2 ? static_cast<unsigned>(1u + (gen() % (half - 1u)))
+                          : 0u;
     }
     return keys;
 }
@@ -62,8 +93,12 @@ constexpr std::uint64_t feistelEncrypt(std::uint64_t value, unsigned bits,
     const std::uint64_t mask = detail::lowMask(half);
     std::uint64_t l = (value >> half) & mask;
     std::uint64_t r = value & mask;
-    for (const auto &rk : keys.rounds) {
-        const std::uint64_t f = ((r * rk.mult) ^ rk.xork) & mask;
+    const int n = keys.num_rounds > 0 && keys.num_rounds <= FeistelKeys::kMaxRounds
+                      ? keys.num_rounds
+                      : FeistelKeys::kRounds;
+    for (int i = 0; i < n; ++i) {
+        const auto &rk = keys.rounds[static_cast<std::size_t>(i)];
+        const std::uint64_t f = detail::feistelRoundFn(r, half, rk);
         const std::uint64_t newR = (l ^ f) & mask;
         l = r;
         r = newR;
@@ -78,9 +113,12 @@ constexpr std::uint64_t feistelDecrypt(std::uint64_t value, unsigned bits,
     const std::uint64_t mask = detail::lowMask(half);
     std::uint64_t l = (value >> half) & mask;
     std::uint64_t r = value & mask;
-    for (int i = FeistelKeys::kRounds - 1; i >= 0; --i) {
+    const int n = keys.num_rounds > 0 && keys.num_rounds <= FeistelKeys::kMaxRounds
+                      ? keys.num_rounds
+                      : FeistelKeys::kRounds;
+    for (int i = n - 1; i >= 0; --i) {
         const auto &rk = keys.rounds[static_cast<std::size_t>(i)];
-        const std::uint64_t f = ((l * rk.mult) ^ rk.xork) & mask;
+        const std::uint64_t f = detail::feistelRoundFn(l, half, rk);
         const std::uint64_t newL = (r ^ f) & mask;
         r = l;
         l = newL;

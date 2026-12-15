@@ -14,6 +14,8 @@
 
 #include "morok/passes/HashGatedSelfDecrypt.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -41,7 +43,6 @@ namespace morok::passes {
 namespace {
 
 constexpr StringLiteral kBytecodePrefix("morok.vm.bytecode.");
-constexpr std::uint32_t kVmInstrStride = 16;
 
 using Builder = IRBuilder<NoFolder>;
 
@@ -50,9 +51,14 @@ struct StreamSchedule {
     std::uint64_t key_mask = 0;
     std::uint64_t hash_seed = 0;
     std::uint64_t expected_hash = 0;
+    std::uint64_t env_seed = 0;
+    std::uint64_t env_zero_mul = 1;
     std::uint32_t mul = 1;
     std::uint32_t add = 0;
     std::uint8_t xork = 0;
+    ir::HashStepRecipe64 hash_recipe{};
+    ir::MixRecipe64 key_mixer{};
+    ir::MixRecipe64 env_mixer{};
 };
 
 struct MovingState {
@@ -60,6 +66,7 @@ struct MovingState {
     std::uint64_t epoch = 0;
     std::uint64_t mul = 1;
     std::uint64_t add = 0;
+    ir::MixRecipe64 epoch_mixer{};
 };
 
 struct Payload {
@@ -69,28 +76,16 @@ struct Payload {
     std::vector<std::uint8_t> original;
 };
 
-std::uint64_t hashStep(std::uint64_t H, std::uint8_t B) {
-    H ^= static_cast<std::uint64_t>(B);
-    H *= 0xff51afd7ed558ccdULL;
-    H ^= H >> 32;
-    H *= 0xc4ceb9fe1a85ec53ULL;
-    H ^= H >> 29;
-    return H;
-}
-
-std::uint64_t hashBytes(ArrayRef<std::uint8_t> Bytes, std::uint64_t Seed) {
-    std::uint64_t H = Seed;
-    for (std::uint8_t B : Bytes)
-        H = hashStep(H, B);
-    return H;
+std::uint64_t hashBytes(ArrayRef<std::uint8_t> Bytes, std::uint64_t Seed,
+                        const ir::HashStepRecipe64 &Recipe) {
+    return Recipe.hashBytes(Bytes, Seed);
 }
 
 std::uint8_t keyByte(std::uint32_t Offset, std::uint64_t Key,
                      const StreamSchedule &S) {
     std::uint64_t X = Key + S.add;
     X += static_cast<std::uint64_t>(Offset) * S.mul;
-    X ^= X >> 11;
-    X ^= X >> 29;
+    X = S.key_mixer.eval(X);
     return static_cast<std::uint8_t>(X) ^ S.xork;
 }
 
@@ -98,9 +93,14 @@ StreamSchedule makeSchedule(ir::IRRandom &Rng) {
     StreamSchedule S;
     S.key = Rng.next();
     S.hash_seed = Rng.next();
+    S.env_seed = Rng.next();
+    S.env_zero_mul = Rng.next() | 1ULL;
     S.mul = static_cast<std::uint32_t>(Rng.next()) | 1u;
     S.add = static_cast<std::uint32_t>(Rng.next());
     S.xork = static_cast<std::uint8_t>(Rng.next());
+    S.hash_recipe = ir::HashStepRecipe64::generate(Rng);
+    S.key_mixer = ir::MixRecipe64::generate(Rng);
+    S.env_mixer = ir::MixRecipe64::generate(Rng);
     return S;
 }
 
@@ -110,21 +110,13 @@ MovingState makeMovingState(ir::IRRandom &Rng, std::uint32_t Size) {
     M.epoch = Rng.next();
     M.mul = Rng.next() | 1ULL;
     M.add = Rng.next();
+    M.epoch_mixer = ir::MixRecipe64::generate(Rng);
     return M;
 }
 
-Value *emitHashStep(Builder &B, Value *H, Value *Byte) {
-    auto *I64 = B.getInt64Ty();
-    Value *Wide = B.CreateZExt(Byte, I64, "morok.sdb.hash.byte");
-    Value *X = B.CreateXor(H, Wide, "morok.sdb.hash.mix");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                    "morok.sdb.hash.mix");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 32)),
-                    "morok.sdb.hash.mix");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xc4ceb9fe1a85ec53ULL),
-                    "morok.sdb.hash.mix");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                       "morok.sdb.hash.mix");
+Value *emitHashStep(Builder &B, Value *H, Value *Byte,
+                    const ir::HashStepRecipe64 &Recipe) {
+    return Recipe.emitStep(B, H, Byte, "morok.sdb.hash.mix");
 }
 
 Value *emitKeyByte(Builder &B, Value *Index, Value *ComputedHash,
@@ -141,10 +133,7 @@ Value *emitKeyByte(Builder &B, Value *Index, Value *ComputedHash,
         X,
         B.CreateMul(Idx64, ConstantInt::get(I64, S.mul), "morok.sdb.key.mul"),
         "morok.sdb.key.mix");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 11)),
-                    "morok.sdb.key.mix");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                    "morok.sdb.key.mix");
+    X = S.key_mixer.emit(B, X, "morok.sdb.key.mix");
     Value *K = B.CreateTrunc(X, I8, "morok.sdb.key.trunc");
     return B.CreateXor(K, ConstantInt::get(I8, S.xork), "morok.sdb.key");
 }
@@ -156,7 +145,7 @@ std::vector<std::uint8_t> outerEncrypt(ArrayRef<std::uint8_t> Inner,
     for (std::uint32_t I = 0; I < Inner.size(); ++I)
         Outer.push_back(
             static_cast<std::uint8_t>(Inner[I] ^ keyByte(I, S.key, S)));
-    S.expected_hash = hashBytes(Outer, S.hash_seed);
+    S.expected_hash = hashBytes(Outer, S.hash_seed, S.hash_recipe);
     S.key_mask = S.key ^ S.expected_hash;
     return Outer;
 }
@@ -300,28 +289,25 @@ GlobalVariable *createPoisonPayload(Module &M, StringRef Suffix,
                                     ir::IRRandom &Rng) {
     std::vector<std::uint8_t> Poisoned;
     Poisoned.reserve(Original.size());
-    std::uint64_t Mixer = Rng.next() | 1ULL;
+    const auto PoisonMixer = ir::MixRecipe64::generate(Rng);
+    const std::uint64_t Mixer = Rng.next() | 1ULL;
+    const std::uint64_t StepMul = Rng.next() | 1ULL;
+    const std::uint8_t ByteStep =
+        static_cast<std::uint8_t>(Rng.next() | 1u);
     std::uint64_t Lane = Rng.next();
     for (std::uint32_t I = 0; I < Original.size(); ++I) {
         if ((I & 7u) == 0) {
-            Lane = Rng.next() ^
-                   (Mixer + (static_cast<std::uint64_t>(I) + 1) *
-                                0x9e3779b97f4a7c15ULL);
-            Lane ^= Lane >> 30;
-            Lane *= 0xbf58476d1ce4e5b9ULL;
-            Lane ^= Lane >> 27;
-            Lane *= 0x94d049bb133111ebULL;
-            Lane ^= Lane >> 31;
+            Lane = PoisonMixer.eval(
+                Rng.next() ^
+                (Mixer + (static_cast<std::uint64_t>(I) + 1) * StepMul));
         }
         std::uint8_t Byte =
             static_cast<std::uint8_t>(Lane >> ((I & 7u) * 8u));
         Byte ^= static_cast<std::uint8_t>(
-            (Mixer >> (((I + 3u) & 7u) * 8u)) + (I * 0x6Du) + (I >> 2));
-        if ((I % kVmInstrStride) == 0) {
-            Byte = nonZeroByteDifferentFrom(Byte, Original[I]);
-        } else if (Byte == 0) {
-            Byte = 0xA5u;
-        }
+            (Mixer >> (((I + 3u) & 7u) * 8u)) + (I * ByteStep) + (I >> 2));
+        // Guarantee every poisoned byte is non-zero and differs from the
+        // original bytecode regardless of VM instruction stride or layout.
+        Byte = nonZeroByteDifferentFrom(Byte, Original[I]);
         Poisoned.push_back(Byte);
     }
 
@@ -388,12 +374,7 @@ Value *mixMoveEpoch(Builder &B, Value *Epoch, Value *ExpectedHash,
     X = B.CreateMul(X, ConstantInt::get(I64, Move.mul),
                     "morok.sdb.move.epoch.mix");
     X = B.CreateXor(X, StableEnvironmentKey, "morok.sdb.move.epoch.mix");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 33)),
-                    "morok.sdb.move.epoch.mix");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                    "morok.sdb.move.epoch.mix");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                       "morok.sdb.move.epoch.next");
+    return Move.epoch_mixer.emit(B, X, "morok.sdb.move.epoch.next");
 }
 
 Value *nextRotation(Builder &B, Value *CurrentRot, Value *NextEpoch,
@@ -427,7 +408,8 @@ Value *asI64(Builder &B, Value *V) {
     return ConstantInt::get(I64, 0);
 }
 
-Value *volatileStableZero(Builder &B, Value *V, StringRef Name) {
+Value *volatileStableZero(Builder &B, Value *V, std::uint64_t ZeroMul,
+                          StringRef Name) {
     auto *I64 = B.getInt64Ty();
     Value *Wide = asI64(B, V);
     auto *Slot = B.CreateAlloca(I64, nullptr, "morok.sdb.env.slot");
@@ -442,7 +424,7 @@ Value *volatileStableZero(Builder &B, Value *V, StringRef Name) {
     C->setVolatile(true);
     C->setAlignment(Align(8));
     Value *Delta = B.CreateXor(A, C, "morok.sdb.env.zero");
-    return B.CreateMul(Delta, ConstantInt::get(I64, 0x9e3779b97f4a7c15ULL),
+    return B.CreateMul(Delta, ConstantInt::get(I64, ZeroMul | 1ULL),
                        "morok.sdb.env.mix");
 }
 
@@ -460,16 +442,11 @@ Value *volatileStableValue(Builder &B, Value *V, StringRef Name) {
     return Loaded;
 }
 
-Value *mixEnvironmentValue(Builder &B, Value *Acc, Value *V, StringRef Name) {
-    auto *I64 = B.getInt64Ty();
+Value *mixEnvironmentValue(Builder &B, Value *Acc, Value *V,
+                           const ir::MixRecipe64 &Mixer, StringRef Name) {
     Value *X =
         B.CreateXor(Acc, volatileStableValue(B, V, Name), "morok.sdb.env.live");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xbf58476d1ce4e5b9ULL),
-                    "morok.sdb.env.live");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 31)),
-                    "morok.sdb.env.live");
-    return B.CreateMul(X, ConstantInt::get(I64, 0x94d049bb133111ebULL),
-                       "morok.sdb.env.live");
+    return Mixer.emit(B, X, "morok.sdb.env.live");
 }
 
 bool isX86Target(const Triple &TT) {
@@ -597,21 +574,26 @@ Value *emitLinuxVolumeFingerprint(Builder &B) {
 }
 
 Value *emitEnvironmentZero(Builder &B, Module &M, Function *Fn,
-                           GlobalVariable *Payload) {
+                           GlobalVariable *Payload, const StreamSchedule &S) {
     auto *I32 = B.getInt32Ty();
     auto *I64 = B.getInt64Ty();
     Value *Acc = ConstantInt::get(I64, 0);
 
     Value *FnAddr = B.CreatePtrToInt(Fn, I64, "morok.sdb.env.fn");
-    Acc = B.CreateXor(Acc, volatileStableZero(B, FnAddr, "morok.sdb.env.fn"),
-                      "morok.sdb.env.acc");
+    Acc = B.CreateXor(
+        Acc, volatileStableZero(B, FnAddr, S.env_zero_mul, "morok.sdb.env.fn"),
+        "morok.sdb.env.acc");
     Value *PayloadAddr =
         B.CreatePtrToInt(Payload, I64, "morok.sdb.env.payload");
     Acc = B.CreateXor(
-        Acc, volatileStableZero(B, PayloadAddr, "morok.sdb.env.payload"),
+        Acc,
+        volatileStableZero(B, PayloadAddr, S.env_zero_mul,
+                           "morok.sdb.env.payload"),
         "morok.sdb.env.acc");
     Acc = B.CreateXor(
-        Acc, volatileStableZero(B, emitCycleProbe(B, M), "morok.sdb.env.cycle"),
+        Acc,
+        volatileStableZero(B, emitCycleProbe(B, M), S.env_zero_mul,
+                           "morok.sdb.env.cycle"),
         "morok.sdb.env.acc");
 
     const Triple TT(M.getTargetTriple());
@@ -626,13 +608,13 @@ Value *emitEnvironmentZero(Builder &B, Module &M, Function *Fn,
             Acc,
             volatileStableZero(
                 B, packRegs64(B, Eax0, Ebx0, "morok.sdb.env.cpuid.lo"),
-                "morok.sdb.env.cpuid.lo"),
+                S.env_zero_mul, "morok.sdb.env.cpuid.lo"),
             "morok.sdb.env.acc");
         Acc = B.CreateXor(
             Acc,
             volatileStableZero(
                 B, packRegs64(B, Ecx0, Edx0, "morok.sdb.env.cpuid.hi"),
-                "morok.sdb.env.cpuid.hi"),
+                S.env_zero_mul, "morok.sdb.env.cpuid.hi"),
             "morok.sdb.env.acc");
         // No RDTSCP environment term: it raises #UD on x86 CPUs/VMs that lack
         // the feature, and its result is folded through volatileStableZero (it
@@ -644,6 +626,7 @@ Value *emitEnvironmentZero(Builder &B, Module &M, Function *Fn,
     if (TT.isOSLinux() && TT.getArch() == Triple::x86_64)
         Acc = B.CreateXor(Acc,
                           volatileStableZero(B, emitLinuxVolumeFingerprint(B),
+                                             S.env_zero_mul,
                                              "morok.sdb.env.volume"),
                           "morok.sdb.env.acc");
 
@@ -651,17 +634,19 @@ Value *emitEnvironmentZero(Builder &B, Module &M, Function *Fn,
 }
 
 Value *emitStableEnvironmentKey(Builder &B, Module &M, Function *IdentityFn,
-                                GlobalVariable *Payload) {
+                                GlobalVariable *Payload,
+                                const StreamSchedule &S) {
     auto *I32 = B.getInt32Ty();
     auto *I64 = B.getInt64Ty();
-    Value *Acc = ConstantInt::get(I64, 0x6a09e667f3bcc909ULL);
+    Value *Acc = ConstantInt::get(I64, S.env_seed);
 
     Value *FnAddr = B.CreatePtrToInt(IdentityFn, I64, "morok.sdb.env.live.fn");
-    Acc = mixEnvironmentValue(B, Acc, FnAddr, "morok.sdb.env.live.fn");
+    Acc = mixEnvironmentValue(B, Acc, FnAddr, S.env_mixer,
+                              "morok.sdb.env.live.fn");
     Value *PayloadAddr =
         B.CreatePtrToInt(Payload, I64, "morok.sdb.env.live.payload");
-    Acc =
-        mixEnvironmentValue(B, Acc, PayloadAddr, "morok.sdb.env.live.payload");
+    Acc = mixEnvironmentValue(B, Acc, PayloadAddr, S.env_mixer,
+                              "morok.sdb.env.live.payload");
 
     const Triple TT(M.getTargetTriple());
     if (isX86Target(TT)) {
@@ -677,10 +662,10 @@ Value *emitStableEnvironmentKey(Builder &B, Module &M, Function *IdentityFn,
             B.CreateExtractValue(Cpu0, {3}, "morok.sdb.env.live.edx0");
         Acc = mixEnvironmentValue(
             B, Acc, packRegs64(B, Eax0, Ebx0, "morok.sdb.env.live.cpuid0.lo"),
-            "morok.sdb.env.live.cpuid0.lo");
+            S.env_mixer, "morok.sdb.env.live.cpuid0.lo");
         Acc = mixEnvironmentValue(
             B, Acc, packRegs64(B, Ecx0, Edx0, "morok.sdb.env.live.cpuid0.hi"),
-            "morok.sdb.env.live.cpuid0.hi");
+            S.env_mixer, "morok.sdb.env.live.cpuid0.hi");
 
         Value *Cpu1 = emitCpuidProbe(B, M, ConstantInt::get(I32, 1),
                                      ConstantInt::get(I32, 0));
@@ -692,14 +677,14 @@ Value *emitStableEnvironmentKey(Builder &B, Module &M, Function *IdentityFn,
             B.CreateExtractValue(Cpu1, {3}, "morok.sdb.env.live.edx1");
         Acc = mixEnvironmentValue(
             B, Acc, packRegs64(B, Eax1, Ecx1, "morok.sdb.env.live.cpuid1.lo"),
-            "morok.sdb.env.live.cpuid1.lo");
-        Acc = mixEnvironmentValue(B, Acc, B.CreateZExt(Edx1, I64),
+            S.env_mixer, "morok.sdb.env.live.cpuid1.lo");
+        Acc = mixEnvironmentValue(B, Acc, B.CreateZExt(Edx1, I64), S.env_mixer,
                                   "morok.sdb.env.live.cpuid1.hi");
     }
 
     if (TT.isOSLinux() && TT.getArch() == Triple::x86_64)
         Acc = mixEnvironmentValue(B, Acc, emitLinuxVolumeFingerprint(B),
-                                  "morok.sdb.env.live.volume");
+                                  S.env_mixer, "morok.sdb.env.live.volume");
 
     return Acc;
 }
@@ -772,9 +757,9 @@ Function *createEnsure(Module &M, Payload &P, GlobalVariable *Ready,
     Scratch->setAlignment(Align(1));
     Value *ContextZero =
         ContextKeying ? emitContextZero(EB, Fn) : ConstantInt::get(I64, 0);
-    Value *EnvironmentZero = emitEnvironmentZero(EB, M, Fn, P.bytecode);
+    Value *EnvironmentZero = emitEnvironmentZero(EB, M, Fn, P.bytecode, S);
     Value *StableEnvironmentKey =
-        emitStableEnvironmentKey(EB, M, P.helper, P.bytecode);
+        emitStableEnvironmentKey(EB, M, P.helper, P.bytecode, S);
     ContextZero =
         EB.CreateXor(ContextZero, EnvironmentZero, "morok.sdb.key.env.zero");
     auto *BoundLoad = EB.CreateLoad(I1, Bound, "morok.sdb.bound.load");
@@ -860,7 +845,7 @@ Function *createEnsure(Module &M, Payload &P, GlobalVariable *Ready,
         Enc, scratchPtr(HB, Scratch, HashI, "morok.sdb.move.scratch.ptr"));
     ScratchStore->setVolatile(true);
     ScratchStore->setAlignment(Align(1));
-    Value *NextHash = emitHashStep(HB, Hash, Enc);
+    Value *NextHash = emitHashStep(HB, Hash, Enc, S.hash_recipe);
     Value *NextHashI =
         HB.CreateAdd(HashI, ConstantInt::get(I32, 1), "morok.sdb.hash.next");
     HashI->addIncoming(NextHashI, HashLoop);
@@ -992,9 +977,9 @@ Function *createSeal(Module &M, Payload &P, GlobalVariable *Ready,
     Scratch->setAlignment(Align(1));
     Value *ContextZero =
         ContextKeying ? emitContextZero(EB, Fn) : ConstantInt::get(I64, 0);
-    Value *EnvironmentZero = emitEnvironmentZero(EB, M, Fn, P.bytecode);
+    Value *EnvironmentZero = emitEnvironmentZero(EB, M, Fn, P.bytecode, S);
     Value *StableEnvironmentKey =
-        emitStableEnvironmentKey(EB, M, P.helper, P.bytecode);
+        emitStableEnvironmentKey(EB, M, P.helper, P.bytecode, S);
     ContextZero =
         EB.CreateXor(ContextZero, EnvironmentZero, "morok.sdb.key.env.zero");
     ContextZero =
@@ -1060,7 +1045,7 @@ Function *createSeal(Module &M, Payload &P, GlobalVariable *Ready,
     Inner->setAlignment(Align(1));
     Value *Key = emitKeyByte(SB, SealI, ExpectedHash, KeyMask, ContextZero, S);
     Value *Outer = SB.CreateXor(Inner, Key, "morok.sdb.outer.seal");
-    Value *NextSealHash = emitHashStep(SB, SealHash, Outer);
+    Value *NextSealHash = emitHashStep(SB, SealHash, Outer, S.hash_recipe);
     auto *ScratchStore = SB.CreateStore(
         Outer, scratchPtr(SB, Scratch, SealI, "morok.sdb.move.scratch.ptr"));
     ScratchStore->setVolatile(true);

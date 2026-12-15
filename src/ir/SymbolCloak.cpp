@@ -6,6 +6,8 @@
 
 #include "morok/ir/SymbolCloak.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "morok/ir/IRRandom.hpp"
 
 #include "llvm/IR/Attributes.h"
@@ -154,22 +156,23 @@ Value *emitRecipeFinalizer(IRBuilderBase &B, const KeystreamRecipe &R,
 }
 
 Value *emitOpaqueMix(IRBuilderBase &B, Value *V, Value *Salt,
-                     const Twine &name) {
+                     const MixRecipe64 &Recipe, const Twine &name) {
     auto *I64 = B.getInt64Ty();
     Value *X = B.CreateXor(V, Salt, name + ".x");
     Value *Odd = B.CreateOr(Salt, ConstantInt::get(I64, 1), name + ".odd");
     X = B.CreateMul(X, Odd, name + ".m");
-    Value *R = B.CreateOr(
-        B.CreateShl(X, ConstantInt::get(I64, 13), name + ".l"),
-        B.CreateLShr(X, ConstantInt::get(I64, 51), name + ".r"), name + ".rot");
-    Value *SaltMix =
-        B.CreateMul(Salt, ConstantInt::get(I64, kXorMul), name + ".sm");
-    return B.CreateXor(R, SaltMix, name + ".y");
+    return Recipe.emit(B, X, name + ".y");
 }
 
-Function *opaqueZeroHelper(Module &M) {
+Function *opaqueZeroHelper(Module &M, std::uint64_t SeedHint = 0) {
     if (Function *Existing = M.getFunction("morok.opaque.zero"))
         return Existing;
+
+    std::uint64_t MixSeed = SeedHint;
+    if (auto *SeedGV = M.getGlobalVariable("morok.cloak.seed", true))
+        if (auto *CI = dyn_cast_or_null<ConstantInt>(SeedGV->getInitializer()))
+            MixSeed ^= CI->getZExtValue();
+    const MixRecipe64 Recipe = MixRecipe64::fromSeed(MixSeed);
 
     LLVMContext &Ctx = M.getContext();
     auto *I64 = Type::getInt64Ty(Ctx);
@@ -192,8 +195,8 @@ Function *opaqueZeroHelper(Module &M) {
     emitStaticAnalysisBarrier(B, M);
     LoadInst *Bv =
         B.CreateLoad(I64, Slot, /*isVolatile=*/true, "morok.opaque.b");
-    Value *MA = emitOpaqueMix(B, A, Salt, "morok.opaque.ma");
-    Value *MB = emitOpaqueMix(B, Bv, Salt, "morok.opaque.mb");
+    Value *MA = emitOpaqueMix(B, A, Salt, Recipe, "morok.opaque.ma");
+    Value *MB = emitOpaqueMix(B, Bv, Salt, Recipe, "morok.opaque.mb");
     B.CreateRet(B.CreateXor(MA, MB, "morok.opaque.zero"));
     return Fn;
 }
@@ -341,7 +344,7 @@ Value *emitRuntimeOpaqueZero(IRBuilderBase &B, Module &M, std::uint64_t salt,
 
     AllocaInst *Anchor = entryAlloca(B, I8, Twine(prefix) + ".anchor");
     Value *Addr = B.CreatePtrToInt(Anchor, I64, Twine(prefix) + ".addr");
-    Function *Helper = opaqueZeroHelper(M);
+    Function *Helper = opaqueZeroHelper(M, salt);
     return B.CreateCall(Helper->getFunctionType(), Helper,
                         {Addr, ConstantInt::get(I64, salt)},
                         Twine(prefix) + ".zero");
@@ -387,8 +390,8 @@ Value *emitCloakedSymbol(IRBuilderBase &B, Module &M, StringRef symbol,
     const std::uint64_t SeedVal =
         cast<ConstantInt>(Seed->getInitializer())->getZExtValue();
 
-    // Per-site choices: keystream variant, combine operation, and key material.
-    const unsigned Variant = rng.range(kKeystreamVariants);
+    // Per-site polymorphic keystream recipe, combine op, and key material.
+    const KeystreamRecipe Recipe = randomKeystreamRecipe(rng);
     const bool AddCombine = rng.range(2) == 0;
     const std::uint64_t SiteKey = rng.next();
     const std::uint64_t Mul = rng.next() | 1ull;
@@ -403,7 +406,7 @@ Value *emitCloakedSymbol(IRBuilderBase &B, Module &M, StringRef symbol,
     CipherBytes.reserve(Len);
     for (std::uint32_t j = 0; j < Len; ++j) {
         const auto Ks = static_cast<std::uint8_t>(
-            keystreamValue(Variant, K0, j, Mul) & 0xFFu);
+            keystreamValue(Recipe, K0, j, Mul) & 0xFFu);
         const auto Plain = static_cast<std::uint8_t>(Bytes[j]);
         const auto C = AddCombine ? static_cast<std::uint8_t>(Plain + Ks)
                                   : static_cast<std::uint8_t>(Plain ^ Ks);
@@ -429,7 +432,7 @@ Value *emitCloakedSymbol(IRBuilderBase &B, Module &M, StringRef symbol,
         "morok.cloak.store.byte");
 
     for (std::uint32_t j = 0; j < Len; ++j) {
-        Value *Ks = emitKeystream(B, Variant, RtKey, j, Mul);
+        Value *Ks = emitKeystream(B, Recipe, RtKey, j, Mul);
         Value *KsByte = B.CreateTrunc(Ks, I8);
         Value *CipherPtr = B.CreateInBoundsGEP(
             ArrTy, CipherGV,

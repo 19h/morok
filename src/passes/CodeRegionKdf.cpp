@@ -32,33 +32,33 @@ Value *codePtr(IRBuilderBase &B, Function *Target, Value *Idx,
 } // namespace
 
 std::uint64_t hashStep(std::uint64_t H, std::uint8_t Byte) {
-    H ^= Byte;
-    H *= 0xff51afd7ed558ccdULL;
-    H ^= H >> 32;
-    H *= 0xc4ceb9fe1a85ec53ULL;
-    return H ^ (H >> 29);
+    return ir::HashStepRecipe64::fromSeed(0x6D6F726F6B6B6466ULL).step(H, Byte);
 }
 
 std::uint64_t hashBytes(ArrayRef<std::uint8_t> Bytes, std::uint64_t Seed) {
-    std::uint64_t H = Seed;
-    for (std::uint8_t B : Bytes)
-        H = hashStep(H, B);
-    return H;
+    return ir::HashStepRecipe64::fromSeed(0x6D6F726F6B6B6466ULL)
+        .hashBytes(Bytes, Seed);
+}
+
+std::uint64_t hashStep(std::uint64_t H, std::uint8_t Byte,
+                       const ir::HashStepRecipe64 &Recipe) {
+    return Recipe.step(H, Byte);
+}
+
+std::uint64_t hashBytes(ArrayRef<std::uint8_t> Bytes, std::uint64_t Seed,
+                        const ir::HashStepRecipe64 &Recipe) {
+    return Recipe.hashBytes(Bytes, Seed);
 }
 
 Value *emitHashStep(IRBuilderBase &B, Value *H, Value *Byte,
                     const Twine &Name) {
-    auto *I64 = B.getInt64Ty();
-    Value *Wide = B.CreateZExt(Byte, I64, Name + ".byte");
-    Value *X = B.CreateXor(H, Wide, Name + ".mix");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                    Name + ".mix");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 32)),
-                    Name + ".mix");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xc4ceb9fe1a85ec53ULL),
-                    Name + ".mix");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                       Name + ".mix");
+    return ir::HashStepRecipe64::fromSeed(0x6D6F726F6B6B6466ULL)
+        .emitStep(B, H, Byte, Name);
+}
+
+Value *emitHashStep(IRBuilderBase &B, Value *H, Value *Byte,
+                    const ir::HashStepRecipe64 &Recipe, const Twine &Name) {
+    return Recipe.emitStep(B, H, Byte, Name);
 }
 
 SealedCodeHash emitSealedCodeHash(IRBuilderBase &CheckB,
@@ -71,7 +71,9 @@ SealedCodeHash emitSealedCodeHash(IRBuilderBase &CheckB,
                                   Value *UnsealedValue,
                                   StringRef Prefix,
                                   StringRef FinalName,
-                                  bool FailClosedOnUnsealed) {
+                                  const ir::HashStepRecipe64 &Recipe,
+                                  bool FailClosedOnUnsealed,
+                                  std::uint64_t FailClosedSalt) {
     auto *I32 = CheckB.getInt32Ty();
     auto *I64 = CheckB.getInt64Ty();
     auto *I8 = CheckB.getInt8Ty();
@@ -99,7 +101,7 @@ SealedCodeHash emitSealedCodeHash(IRBuilderBase &CheckB,
         Prefix + ".code.byte");
     CodeByte->setVolatile(true);
     CodeByte->setAlignment(Align(1));
-    Value *NextCH = emitHashStep(CheckB, CH, CodeByte, Prefix + ".hash");
+    Value *NextCH = emitHashStep(CheckB, CH, CodeByte, Recipe, Prefix + ".hash");
     Value *NextCI =
         CheckB.CreateAdd(CI, ConstantInt::get(I32, 1), Prefix + ".code.next");
     CI->addIncoming(NextCI, CodeLoop);
@@ -111,35 +113,45 @@ SealedCodeHash emitSealedCodeHash(IRBuilderBase &CheckB,
     CheckB.SetInsertPoint(Exit);
     Value *UnsealedIncoming = UnsealedValue;
     if (FailClosedOnUnsealed) {
-        // Fail closed (#106): instead of the caller's benign cancel-to-zero
-        // value, avalanche the live (sentinel) code_size load into a nonzero,
-        // unpredictable corruption so the unsealed path's final hash diverges
-        // from the sealed expected value and every downstream key/constant
-        // reconstruction yields garbage.  This block is only reachable when the
-        // slot is unsealed (HasCode == false); a sealed binary takes the
-        // real-hash path above, so the corruption is never consumed and the
-        // sealed key is reproduced byte-for-byte.  The OR 1 guarantees nonzero.
+        // Fail closed (#106): avalanche the live (sentinel) code_size load
+        // through a per-site randomized mixer so the unsealed path diverges
+        // from the sealed expected value.
         IRBuilderBase::InsertPointGuard CorruptGuard(CheckB);
         CheckB.SetInsertPoint(CodeCheck->getTerminator());
+        const std::uint64_t MixSeed =
+            FailClosedSalt ^ Recipe.mul0 ^
+            (static_cast<std::uint64_t>(Recipe.packParams()) << 32);
+        const auto Mixer = ir::MixRecipe64::fromSeed(MixSeed);
         Value *Wide =
             CheckB.CreateZExt(CodeSizeLoad, I64, Prefix + ".unsealed.wide");
         Value *Salted = CheckB.CreateOr(
-            CheckB.CreateXor(Wide,
-                             ConstantInt::get(I64, 0x9e3779b97f4a7c15ULL),
+            CheckB.CreateXor(Wide, ConstantInt::get(I64, MixSeed | 1ULL),
                              Prefix + ".unsealed.salt"),
             ConstantInt::get(I64, 1), Prefix + ".unsealed.nz");
-        Value *Mixed = CheckB.CreateMul(
-            Salted, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-            Prefix + ".unsealed.mix");
-        Mixed = CheckB.CreateXor(
-            Mixed, CheckB.CreateLShr(Mixed, ConstantInt::get(I64, 33)),
-            Prefix + ".unsealed.mix");
-        UnsealedIncoming = Mixed;
+        UnsealedIncoming = Mixer.emit(CheckB, Salted, Prefix + ".unsealed.mix");
     }
     auto *FinalH = CheckB.CreatePHI(I64, 2, FinalName);
     FinalH->addIncoming(UnsealedIncoming, CodeCheck);
     FinalH->addIncoming(NextCH, CodeLoop);
     return {HasCode, FinalH};
+}
+
+SealedCodeHash emitSealedCodeHash(IRBuilderBase &CheckB,
+                                  BasicBlock *CodeCheck,
+                                  BasicBlock *CodeLoop,
+                                  BasicBlock *Exit,
+                                  Function *Target,
+                                  GlobalVariable *CodeSize,
+                                  Value *Seed,
+                                  Value *UnsealedValue,
+                                  StringRef Prefix,
+                                  StringRef FinalName,
+                                  bool FailClosedOnUnsealed) {
+    return emitSealedCodeHash(
+        CheckB, CodeCheck, CodeLoop, Exit, Target, CodeSize, Seed,
+        UnsealedValue, Prefix, FinalName,
+        ir::HashStepRecipe64::fromSeed(0x6D6F726F6B6B6466ULL),
+        FailClosedOnUnsealed, 0x6D6F726F6B6B6466ULL);
 }
 
 } // namespace morok::passes::code_region_kdf

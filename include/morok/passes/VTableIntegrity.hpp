@@ -7,6 +7,8 @@
 #ifndef MOROK_PASSES_VTABLE_INTEGRITY_HPP
 #define MOROK_PASSES_VTABLE_INTEGRITY_HPP
 
+#include "morok/ir/IRRandom.hpp"
+
 #include "llvm/IR/PassManager.h"
 
 namespace llvm {
@@ -16,7 +18,11 @@ class Module;
 namespace morok::passes {
 
 /// Verify recognized C++ virtual dispatches against expected vptr address
-/// points and vtable slot targets. Returns true if any dispatch was guarded.
+/// points and vtable slot targets using a per-build seed. Returns true if any
+/// dispatch was guarded.
+bool vtableIntegrityModule(llvm::Module &M, ir::IRRandom &rng);
+
+/// Deterministic module-derived overload for standalone callers without RNG.
 bool vtableIntegrityModule(llvm::Module &M);
 
 /// New-PM module-pass wrapper for standalone use (`-passes=morok-vtable`).

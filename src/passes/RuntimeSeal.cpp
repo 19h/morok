@@ -6,6 +6,8 @@
 
 #include "morok/passes/RuntimeSeal.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/ADT/SmallString.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
@@ -51,16 +53,7 @@ Value *mix64(IRBuilderBase &B, Value *X, std::uint64_t Salt,
              const Twine &Name) {
     auto *I64 = B.getInt64Ty();
     X = B.CreateAdd(X, ConstantInt::get(I64, Salt), Name + ".add");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 33)),
-                    Name + ".fold33");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                    Name + ".mul0");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                    Name + ".fold29");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xc4ceb9fe1a85ec53ULL),
-                    Name + ".mul1");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 32)),
-                       Name + ".fold32");
+    return ir::MixRecipe64::fromSeed(Salt).emit(B, X, Name);
 }
 
 GlobalVariable *getScoreSlot(Module &M, StringRef Channel, StringRef Slot,
@@ -132,7 +125,7 @@ Value *emitKdf64(IRBuilderBase &B, Value *Delta, std::uint64_t Domain,
     Value *Seed =
         B.CreateXor(Delta, ConstantInt::get(I64, Domain),
                     Name + ".domain");
-    Value *Mixed = mix64(B, Seed, Domain ^ 0x9E3779B97F4A7C15ULL, Name);
+    Value *Mixed = mix64(B, Seed, Domain, Name);
     return B.CreateSelect(Dirty, Mixed, ConstantInt::get(I64, 0),
                           Name + ".key");
 }
@@ -152,17 +145,11 @@ void foldFlag(IRBuilderBase &B, StringRef Channel, Value *Flag,
     auto *Cur = B.CreateLoad(I64, Seal, Name + ".cur");
     Cur->setVolatile(true);
     Cur->setAlignment(Align(8));
-    Value *Rot = B.CreateOr(B.CreateShl(Cur, ConstantInt::get(I64, 17)),
-                            B.CreateLShr(Cur, ConstantInt::get(I64, 47)),
-                            Name + ".rot");
-    Value *Mixed =
-        B.CreateXor(Rot, ConstantInt::get(I64, Salt ^ 0xD6E8FEB86659FD93ULL),
-                    Name + ".salt");
-    Mixed = B.CreateMul(
-        Mixed, ConstantInt::get(I64, (Salt ^ 0x9E3779B97F4A7C15ULL) | 1ULL),
-        Name + ".mul");
-    Mixed = B.CreateAdd(
-        Mixed, ConstantInt::get(I64, (Salt + 0xA0761D6478BD642FULL) | 1ULL),
+    const std::uint64_t InitSeed = initialValue(Seal);
+    const ir::MixRecipe64 Recipe =
+        ir::MixRecipe64::fromSeed(Salt ^ InitSeed);
+    Value *Mixed = Recipe.emit(
+        B, B.CreateXor(Cur, ConstantInt::get(I64, Salt), Name + ".salt"),
         Name + ".mix");
     Value *Next = B.CreateSelect(Tripped, Mixed, Cur, Name + ".next");
     auto *Store = B.CreateStore(Next, Seal);
@@ -187,7 +174,7 @@ void foldWord(IRBuilderBase &B, StringRef Channel, Value *Word,
     Cur->setVolatile(true);
     Cur->setAlignment(Align(8));
     Value *Input = B.CreateXor(Cur, Word64, Name + ".word");
-    Value *Mixed = mix64(B, Input, Salt ^ 0xA0761D6478BD642FULL, Name);
+    Value *Mixed = mix64(B, Input, Salt ^ initialValue(Seal), Name);
     Value *Next = B.CreateSelect(Active, Mixed, Cur, Name + ".next");
     auto *Store = B.CreateStore(Next, Seal);
     Store->setVolatile(true);
@@ -267,7 +254,7 @@ void foldWeightedFlag(IRBuilderBase &B, StringRef Channel, Value *Flag,
                                    NextEvidence, Name + ".word");
     ScoreWord = B.CreateSelect(ShouldCommit, ScoreWord,
                                ConstantInt::get(I64, 0), Name + ".active");
-    foldWord(B, Channel, ScoreWord, Salt ^ 0x5A17C0DEF00D5A17ULL,
+    foldWord(B, Channel, ScoreWord, Salt ^ (initialValue(findChannel(*M, Channel)) + 1ULL),
              Name + ".seal");
 
     Value *NextCommitted =

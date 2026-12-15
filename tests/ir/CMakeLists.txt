@@ -12,6 +12,7 @@ morok_add_unit_test(morok_ir_tests
     test_ir_torture_passes.cpp
     test_ir_torture_pipeline.cpp
     test_ir_torture_canonical.cpp
+    test_primitive_diversity.cpp
     test_returnless_dispatch.cpp
     test_code_region_kdf.cpp
     test_misleading_metadata.cpp

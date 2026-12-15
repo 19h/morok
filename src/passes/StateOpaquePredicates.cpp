@@ -13,6 +13,8 @@
 
 #include "morok/passes/StateOpaquePredicates.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -205,27 +207,27 @@ Value *buildToken(IRBuilder<NoFolder> &B, Value *State,
     return Token;
 }
 
-Value *buildPredicate(IRBuilder<NoFolder> &B, AllocaInst *StateVar,
-                      AllocaInst *Shadow, std::vector<Value *> Terms,
-                      const StateOpParams &Params, ir::IRRandom &rng) {
+ir::OpaquePredicate buildPredicate(IRBuilder<NoFolder> &B, Module &M,
+                                   AllocaInst *StateVar, AllocaInst *Shadow,
+                                   std::vector<Value *> Terms,
+                                   const StateOpParams &Params,
+                                   ir::IRRandom &rng) {
     auto *I32 = B.getInt32Ty();
     Value *State = B.CreateLoad(I32, StateVar, "morok.stateop.state");
     Value *Token = buildToken(B, State, std::move(Terms), Params, rng);
     Value *Cancel = volatileCancel(B, Shadow, Token);
-    Value *TokenShadow =
-        B.CreateXor(Token, Cancel, "morok.stateop.mba.token.shadow");
+    Value *OpaqueZero =
+        ir::emitOpaqueZero(B, M, rng, I32, Token, "morok.stateop.mba.oz");
+    Value *EntangledZero =
+        B.CreateXor(Cancel, OpaqueZero, "morok.stateop.mba.ez");
     Value *Base = B.CreateXor(
         State, ConstantInt::get(I32, static_cast<std::uint32_t>(rng.next())),
         "morok.stateop.mba.base");
-    Value *Key =
-        ConstantInt::get(I32, static_cast<std::uint32_t>(rng.next()) | 1u);
-    Value *Mixed =
-        B.CreateXor(B.CreateAdd(Base, TokenShadow, "morok.stateop.mba.add"),
-                    Key, "morok.stateop.mba.xor");
-    Value *Restored =
-        B.CreateSub(B.CreateXor(Mixed, Key, "morok.stateop.mba.unxor"),
-                    TokenShadow, "morok.stateop.mba.restore");
-    return B.CreateICmpEQ(Restored, Base, "morok.stateop.pred");
+    Value *Target = B.CreateXor(Base, EntangledZero, "morok.stateop.mba.rhs");
+    const bool Flip = rng.chance(50);
+    Value *Pred = Flip ? B.CreateICmpNE(Target, Base, "morok.stateop.pred")
+                       : B.CreateICmpEQ(Target, Base, "morok.stateop.pred");
+    return ir::OpaquePredicate{Pred, !Flip};
 }
 
 void buildFalseBlock(BasicBlock *FalseBB, BasicBlock *Body,
@@ -280,12 +282,15 @@ bool stateOpaquePredicatesFunction(Function &F, const StateOpParams &params,
         BasicBlock *Body = SplitBlock(Head, Pt);
         Instruction *HeadTerm = Head->getTerminator();
         IRBuilder<NoFolder> B(HeadTerm);
-        Value *Pred = buildPredicate(B, State, Shadow, std::move(Terms), params,
-                                     rng);
+        ir::OpaquePredicate Pred = buildPredicate(
+            B, *F.getParent(), State, Shadow, std::move(Terms), params, rng);
         BasicBlock *FalseBB =
             BasicBlock::Create(F.getContext(), kFalsePrefix, &F, Body);
         buildFalseBlock(FalseBB, Body, Shadow, rng);
-        B.CreateCondBr(Pred, Body, FalseBB);
+        if (Pred.realOnTrue)
+            B.CreateCondBr(Pred.cond, Body, FalseBB);
+        else
+            B.CreateCondBr(Pred.cond, FalseBB, Body);
         HeadTerm->eraseFromParent();
         Changed = true;
         ++Count;

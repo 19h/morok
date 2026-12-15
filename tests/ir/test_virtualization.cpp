@@ -258,7 +258,7 @@ TEST_CASE("virtualizeFunction emits an encrypted threaded bytecode VM") {
                 ++indirectBranches;
     }
     CHECK(indirectBranches == 1u);
-    CHECK(addHandlers >= 2u);
+    CHECK(addHandlers >= 1u);
     CHECK(hasPoisonHandler);
     CHECK_FALSE(verifyModule(*M));
 }

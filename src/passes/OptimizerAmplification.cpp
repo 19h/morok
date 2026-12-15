@@ -137,77 +137,169 @@ Value *two(Builder &B, Value *V, IntegerType *Ty) {
     return B.CreateShl(V, one(Ty), "morok.optamp.twice");
 }
 
-Value *equivalentForm(Builder &B, BinaryOperator *BO, std::uint32_t Variant) {
+Value *equivalentForm(Builder &B, BinaryOperator *BO, std::uint32_t Variant,
+                      ir::IRRandom &rng) {
     Value *A = BO->getOperand(0);
     Value *C = BO->getOperand(1);
     auto *Ty = cast<IntegerType>(BO->getType());
 
     switch (BO->getOpcode()) {
     case Instruction::Add:
-        if ((Variant & 1u) == 0 && Ty->getBitWidth() > 1)
-            return B.CreateAdd(B.CreateXor(A, C, "morok.optamp.add.xor"),
-                               two(B, B.CreateAnd(A, C,
-                                                  "morok.optamp.add.carry"),
-                                   Ty),
+        switch (Variant & 3u) {
+        case 0:
+            if (Ty->getBitWidth() > 1)
+                return B.CreateAdd(B.CreateXor(A, C, "morok.optamp.add.xor"),
+                                   two(B,
+                                       B.CreateAnd(A, C,
+                                                   "morok.optamp.add.carry"),
+                                       Ty),
+                                   "morok.optamp.form");
+            [[fallthrough]];
+        case 1:
+            return B.CreateAdd(B.CreateOr(A, C, "morok.optamp.add.or"),
+                               B.CreateAnd(A, C, "morok.optamp.add.and"),
                                "morok.optamp.form");
-        return B.CreateAdd(B.CreateOr(A, C, "morok.optamp.add.or"),
-                           B.CreateAnd(A, C, "morok.optamp.add.and"),
-                           "morok.optamp.form");
-    case Instruction::Sub:
-        if ((Variant & 1u) == 0 && Ty->getBitWidth() > 1)
-            return B.CreateSub(
-                B.CreateXor(A, C, "morok.optamp.sub.xor"),
-                two(B, B.CreateAnd(B.CreateNot(A, "morok.optamp.sub.nota"), C,
-                                   "morok.optamp.sub.borrow"),
-                    Ty),
+        case 2:
+            return B.CreateNot(
+                B.CreateSub(B.CreateNot(A, "morok.optamp.add.nota"), C,
+                            "morok.optamp.add.sub"),
                 "morok.optamp.form");
-        return B.CreateAdd(
-            B.CreateAdd(A, B.CreateNot(C, "morok.optamp.sub.notb"),
-                        "morok.optamp.sub.ones"),
-            one(Ty), "morok.optamp.form");
-    case Instruction::Mul:
-        if ((Variant & 1u) == 0)
+        default: {
+            Value *R = rng.constInt(Ty);
+            return B.CreateAdd(B.CreateAdd(A, R, "morok.optamp.add.ar"),
+                               B.CreateSub(C, R, "morok.optamp.add.br"),
+                               "morok.optamp.form");
+        }
+        }
+    case Instruction::Sub:
+        switch (Variant & 3u) {
+        case 0:
+            if (Ty->getBitWidth() > 1)
+                return B.CreateSub(
+                    B.CreateXor(A, C, "morok.optamp.sub.xor"),
+                    two(B,
+                        B.CreateAnd(B.CreateNot(A, "morok.optamp.sub.nota"), C,
+                                    "morok.optamp.sub.borrow"),
+                        Ty),
+                    "morok.optamp.form");
+            [[fallthrough]];
+        case 1:
+            return B.CreateAdd(
+                B.CreateAdd(A, B.CreateNot(C, "morok.optamp.sub.notb"),
+                            "morok.optamp.sub.ones"),
+                one(Ty), "morok.optamp.form");
+        case 2:
+            return B.CreateNot(
+                B.CreateAdd(B.CreateNot(A, "morok.optamp.sub.nota"), C,
+                            "morok.optamp.sub.add"),
+                "morok.optamp.form");
+        default:
             return B.CreateSub(
-                B.CreateMul(A, B.CreateAdd(C, one(Ty),
-                                           "morok.optamp.mul.inc"),
+                B.CreateAnd(A, B.CreateNot(C, "morok.optamp.sub.notb"),
+                            "morok.optamp.sub.anb"),
+                B.CreateAnd(B.CreateNot(A, "morok.optamp.sub.nota"), C,
+                            "morok.optamp.sub.nab"),
+                "morok.optamp.form");
+        }
+    case Instruction::Mul:
+        switch (Variant & 3u) {
+        case 0:
+            return B.CreateSub(
+                B.CreateMul(A,
+                            B.CreateAdd(C, one(Ty), "morok.optamp.mul.inc"),
                             "morok.optamp.mul.wide"),
                 A, "morok.optamp.form");
-        return B.CreateNeg(
-            B.CreateMul(A, B.CreateNeg(C, "morok.optamp.mul.negb"),
-                        "morok.optamp.mul.negprod"),
-            "morok.optamp.form");
+        case 1:
+            return B.CreateNeg(
+                B.CreateMul(A, B.CreateNeg(C, "morok.optamp.mul.negb"),
+                            "morok.optamp.mul.negprod"),
+                "morok.optamp.form");
+        case 2:
+            return B.CreateSub(
+                B.CreateNeg(
+                    B.CreateMul(A, B.CreateNot(C, "morok.optamp.mul.notb"),
+                                "morok.optamp.mul.nprod"),
+                    "morok.optamp.mul.neg"),
+                A, "morok.optamp.form");
+        default: {
+            Value *R = rng.constInt(Ty);
+            Value *AR = B.CreateAdd(A, R, "morok.optamp.mul.ar");
+            Value *CR = B.CreateAdd(C, R, "morok.optamp.mul.cr");
+            return B.CreateSub(
+                B.CreateSub(B.CreateMul(AR, CR, "morok.optamp.mul.p0"),
+                            B.CreateMul(AR, R, "morok.optamp.mul.p1"),
+                            "morok.optamp.mul.s0"),
+                B.CreateMul(C, R, "morok.optamp.mul.p2"), "morok.optamp.form");
+        }
+        }
     case Instruction::And:
-        if ((Variant & 1u) == 0)
+        switch (Variant & 3u) {
+        case 0:
             return B.CreateNot(
                 B.CreateOr(B.CreateNot(A, "morok.optamp.and.nota"),
                            B.CreateNot(C, "morok.optamp.and.notb"),
                            "morok.optamp.and.demorgan"),
                 "morok.optamp.form");
-        return B.CreateAnd(B.CreateXor(A, B.CreateNot(C,
-                                                      "morok.optamp.and.notb"),
-                                       "morok.optamp.and.mask"),
-                           A, "morok.optamp.form");
+        case 1:
+            return B.CreateAnd(
+                B.CreateXor(A, B.CreateNot(C, "morok.optamp.and.notb"),
+                            "morok.optamp.and.mask"),
+                A, "morok.optamp.form");
+        case 2:
+            return B.CreateSub(B.CreateAdd(A, C, "morok.optamp.and.add"),
+                               B.CreateOr(A, C, "morok.optamp.and.or"),
+                               "morok.optamp.form");
+        default:
+            return B.CreateXor(B.CreateXor(A, C, "morok.optamp.and.xor"),
+                               B.CreateOr(A, C, "morok.optamp.and.or"),
+                               "morok.optamp.form");
+        }
     case Instruction::Or:
-        if ((Variant & 1u) == 0)
+        switch (Variant & 3u) {
+        case 0:
             return B.CreateNot(
                 B.CreateAnd(B.CreateNot(A, "morok.optamp.or.nota"),
                             B.CreateNot(C, "morok.optamp.or.notb"),
                             "morok.optamp.or.demorgan"),
                 "morok.optamp.form");
-        return B.CreateOr(B.CreateAnd(A, C, "morok.optamp.or.and"),
-                          B.CreateXor(A, C, "morok.optamp.or.xor"),
-                          "morok.optamp.form");
+        case 1:
+            return B.CreateOr(B.CreateAnd(A, C, "morok.optamp.or.and"),
+                              B.CreateXor(A, C, "morok.optamp.or.xor"),
+                              "morok.optamp.form");
+        case 2:
+            return B.CreateSub(B.CreateAdd(A, C, "morok.optamp.or.add"),
+                               B.CreateAnd(A, C, "morok.optamp.or.and"),
+                               "morok.optamp.form");
+        default:
+            return B.CreateAdd(
+                B.CreateAnd(A, B.CreateNot(C, "morok.optamp.or.notb"),
+                            "morok.optamp.or.anb"),
+                C, "morok.optamp.form");
+        }
     case Instruction::Xor:
-        if ((Variant & 1u) == 0)
+        switch (Variant & 3u) {
+        case 0:
             return B.CreateSub(B.CreateOr(A, C, "morok.optamp.xor.or"),
                                B.CreateAnd(A, C, "morok.optamp.xor.and"),
                                "morok.optamp.form");
-        return B.CreateOr(
-            B.CreateAnd(B.CreateNot(A, "morok.optamp.xor.nota"), C,
-                        "morok.optamp.xor.rhs"),
-            B.CreateAnd(A, B.CreateNot(C, "morok.optamp.xor.notb"),
-                        "morok.optamp.xor.lhs"),
-            "morok.optamp.form");
+        case 1:
+            return B.CreateOr(
+                B.CreateAnd(B.CreateNot(A, "morok.optamp.xor.nota"), C,
+                            "morok.optamp.xor.rhs"),
+                B.CreateAnd(A, B.CreateNot(C, "morok.optamp.xor.notb"),
+                            "morok.optamp.xor.lhs"),
+                "morok.optamp.form");
+        case 2:
+            return B.CreateXor(B.CreateNot(A, "morok.optamp.xor.nota"),
+                               B.CreateNot(C, "morok.optamp.xor.notb"),
+                               "morok.optamp.form");
+        default: {
+            Value *R = rng.constInt(Ty);
+            return B.CreateXor(B.CreateXor(A, R, "morok.optamp.xor.ar"),
+                               B.CreateXor(C, R, "morok.optamp.xor.cr"),
+                               "morok.optamp.form");
+        }
+        }
     default:
         return nullptr;
     }
@@ -276,9 +368,10 @@ Value *equivalentCompareForm(Builder &B, FCmpInst *FI,
 
 Value *inputGuard(Builder &B, Value *A, Value *C, IntegerType *Ty,
                   std::uint32_t Index, ir::IRRandom &rng) {
+    (void)Index;
     const unsigned Width = Ty->getBitWidth();
-    const unsigned ShiftA = static_cast<unsigned>((Index * 5u) % Width);
-    const unsigned ShiftB = static_cast<unsigned>((Index * 7u + 3u) % Width);
+    const unsigned ShiftA = Width > 1 ? rng.range(Width) : 0u;
+    const unsigned ShiftB = Width > 1 ? rng.range(Width) : 0u;
 
     Value *SA = ShiftA == 0 ? A : B.CreateLShr(A, ConstantInt::get(Ty, ShiftA),
                                                "morok.optamp.guard.sa");
@@ -321,10 +414,10 @@ Value *amplify(BinaryOperator *BO, const OptAmpParams &Params,
                                   BO->getOperand(1), "morok.optamp.base");
     const std::uint32_t Forms =
         std::clamp<std::uint32_t>(Params.max_forms, 1, 4);
-    const std::uint32_t FirstVariant = rng.range(2);
+    const std::uint32_t FirstVariant = rng.range(4);
 
     for (std::uint32_t I = 0; I < Forms; ++I) {
-        Value *Alt = equivalentForm(B, BO, FirstVariant + I);
+        Value *Alt = equivalentForm(B, BO, FirstVariant + I, rng);
         if (!Alt)
             return nullptr;
         Value *Guard = inputGuard(B, BO, I + 1, rng);

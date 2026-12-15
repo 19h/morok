@@ -148,10 +148,9 @@ std::optional<EncodedConstant> encodeConstant(Constant *C) {
     return EncodedConstant{CarrierTy, C->getType(), Bits.getZExtValue()};
 }
 
-// Emit the inverse of core::feistelEncrypt as IR (4 reverse rounds), recovering
-// the plaintext from the reconstructed ciphertext.  The round multiply is the
-// non-linear component that defeats purely affine/XOR-fold static recovery of
-// the XOR-share layer.
+// Emit the inverse of core::feistelEncrypt as IR (4..8 reverse rounds with
+// per-round intra-half rotation), recovering the plaintext from the
+// reconstructed ciphertext.
 Value *emitFeistelDecrypt(IRBuilder<NoFolder> &B, Value *V, unsigned bits,
                           const core::FeistelKeys &keys) {
     auto *ty = cast<IntegerType>(V->getType());
@@ -162,12 +161,22 @@ Value *emitFeistelDecrypt(IRBuilder<NoFolder> &B, Value *V, unsigned bits,
     Value *halfV = ConstantInt::get(ty, half);
     Value *l = B.CreateAnd(B.CreateLShr(V, halfV), maskV);
     Value *r = B.CreateAnd(V, maskV);
-    for (int i = core::FeistelKeys::kRounds - 1; i >= 0; --i) {
+    const int n =
+        keys.num_rounds > 0 && keys.num_rounds <= core::FeistelKeys::kMaxRounds
+            ? keys.num_rounds
+            : core::FeistelKeys::kRounds;
+    for (int i = n - 1; i >= 0; --i) {
         const auto &rk = keys.rounds[static_cast<std::size_t>(i)];
         Value *f = B.CreateAnd(
             B.CreateXor(B.CreateMul(l, ConstantInt::get(ty, rk.mult)),
                         ConstantInt::get(ty, rk.xork)),
             maskV);
+        const unsigned shift = half > 1 ? (rk.rot % half) : 0u;
+        if (shift != 0) {
+            Value *lo = B.CreateShl(f, ConstantInt::get(ty, shift));
+            Value *hi = B.CreateLShr(f, ConstantInt::get(ty, half - shift));
+            f = B.CreateAnd(B.CreateOr(lo, hi), maskV);
+        }
         Value *newL = B.CreateAnd(B.CreateXor(r, f), maskV);
         r = l;
         l = newL;
@@ -188,26 +197,49 @@ Value *reconstruct(Module &M, Instruction &user, Constant *c,
     std::uint64_t value = Enc->raw;
 
     // Feistel layer (balanced network needs an even width >= 16).  Encrypt at
-    // compile time, emit the inverse at runtime.
+    // compile time with 4..6 rounds + per-round rotation, emit the inverse.
     const bool useFeistel = feistel && bits >= 16 && (bits % 2 == 0);
     core::FeistelKeys fkeys;
     if (useFeistel) {
-        fkeys = core::makeFeistelKeys(rng.engine(), bits);
+        const int rounds =
+            core::FeistelKeys::kRounds + static_cast<int>(rng.range(3u));
+        fkeys = core::makeFeistelKeys(rng.engine(), bits, rounds);
         value = core::feistelEncrypt(value, bits, fkeys);
     }
-    // Substitute-XOR layer: blind the shared value with a runtime-loaded key so
-    // the shares no longer XOR-fold to the (post-Feistel) value statically.
+    // Substitute-key layer: blind the shared value with a runtime-loaded key
+    // using a seed-chosen invertible op (XOR, SUB, or ADD).
     const std::uint64_t widthMask =
         bits >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << bits) - 1u);
     const bool useSub = subXor && rng.chance(subProb);
+    const std::uint32_t subCodec = useSub ? rng.range(3u) : 0u;
     std::uint64_t subKey = 0;
     if (useSub) {
         subKey = rng.next() & widthMask;
-        value ^= subKey;
+        if (subCodec == 0u)
+            value = (value ^ subKey) & widthMask;
+        else if (subCodec == 1u)
+            value = (value - subKey) & widthMask;
+        else
+            value = (value + subKey) & widthMask;
     }
 
-    const auto shares =
-        core::splitXorShares(value, shareCount, bits, rng.engine());
+    // Randomly choose between XOR shares and modular additive shares so static
+    // XOR-folding of morok.share globals cannot recover all constants.
+    const bool useAddShares = rng.chance(50);
+    std::vector<std::uint64_t> shares;
+    if (!useAddShares) {
+        shares = core::splitXorShares(value, shareCount, bits, rng.engine());
+    } else {
+        shares.reserve(shareCount);
+        std::uint64_t sum = 0;
+        for (unsigned i = 0; i + 1 < shareCount; ++i) {
+            const std::uint64_t s = rng.next() & widthMask;
+            shares.push_back(s);
+            sum = (sum + s) & widthMask;
+        }
+        shares.push_back((value - sum) & widthMask);
+    }
+
     IRBuilder<NoFolder> B(&user);
     Value *acc = nullptr;
     for (std::uint64_t share : shares) {
@@ -215,15 +247,24 @@ Value *reconstruct(Module &M, Instruction &user, Constant *c,
             M, ty, /*isConstant=*/false, GlobalValue::PrivateLinkage,
             ConstantInt::get(ty, share), "morok.share");
         Value *loaded = B.CreateLoad(ty, gv, /*isVolatile=*/true);
-        acc = acc ? B.CreateXor(acc, loaded) : loaded;
+        if (!acc)
+            acc = loaded;
+        else
+            acc = useAddShares ? B.CreateAdd(acc, loaded)
+                               : B.CreateXor(acc, loaded);
     }
-    // Undo the layers in reverse: substitute-XOR (runtime key), then Feistel.
+    // Undo the layers in reverse: substitute-key (runtime key), then Feistel.
     if (useSub) {
         auto *kv = new GlobalVariable(
             M, ty, /*isConstant=*/false, GlobalValue::PrivateLinkage,
             ConstantInt::get(ty, subKey), "morok.subkey");
-        acc = B.CreateXor(acc, B.CreateLoad(ty, kv, /*isVolatile=*/true),
-                          "morok.sub.undo");
+        Value *kLoad = B.CreateLoad(ty, kv, /*isVolatile=*/true);
+        if (subCodec == 0u)
+            acc = B.CreateXor(acc, kLoad, "morok.sub.undo");
+        else if (subCodec == 1u)
+            acc = B.CreateAdd(acc, kLoad, "morok.sub.undo");
+        else
+            acc = B.CreateSub(acc, kLoad, "morok.sub.undo");
     }
     if (useFeistel)
         acc = emitFeistelDecrypt(B, acc, bits, fkeys);

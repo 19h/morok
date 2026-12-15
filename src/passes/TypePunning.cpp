@@ -102,15 +102,38 @@ Type *integerViewType(LLVMContext &Ctx, std::uint64_t bytes) {
     return IntegerType::get(Ctx, static_cast<unsigned>(bytes * 8u));
 }
 
-Type *alternateLoadType(Type *OriginalTy, std::uint64_t bytes) {
+Type *alternateLoadType(Type *OriginalTy, std::uint64_t bytes,
+                        ir::IRRandom &rng) {
     LLVMContext &Ctx = OriginalTy->getContext();
     if (auto *IT = dyn_cast<IntegerType>(OriginalTy)) {
         if (IT->getBitWidth() % 8u != 0)
             return integerViewType(Ctx, bytes);
-        return FixedVectorType::get(Type::getInt8Ty(Ctx),
-                                    static_cast<unsigned>(bytes));
+        SmallVector<Type *, 4> candidates;
+        candidates.push_back(FixedVectorType::get(
+            Type::getInt8Ty(Ctx), static_cast<unsigned>(bytes)));
+        if (bytes >= 4 && (bytes % 2u == 0))
+            candidates.push_back(FixedVectorType::get(
+                Type::getInt16Ty(Ctx), static_cast<unsigned>(bytes / 2u)));
+        if (bytes >= 8 && (bytes % 4u == 0))
+            candidates.push_back(FixedVectorType::get(
+                Type::getInt32Ty(Ctx), static_cast<unsigned>(bytes / 4u)));
+        if (bytes >= 16 && (bytes % 8u == 0))
+            candidates.push_back(FixedVectorType::get(
+                Type::getInt64Ty(Ctx), static_cast<unsigned>(bytes / 8u)));
+        return candidates[rng.range(
+            static_cast<std::uint32_t>(candidates.size()))];
     }
-    return integerViewType(Ctx, bytes);
+    SmallVector<Type *, 4> candidates;
+    candidates.push_back(integerViewType(Ctx, bytes));
+    candidates.push_back(FixedVectorType::get(Type::getInt8Ty(Ctx),
+                                              static_cast<unsigned>(bytes)));
+    if (bytes >= 4 && (bytes % 2u == 0))
+        candidates.push_back(FixedVectorType::get(
+            Type::getInt16Ty(Ctx), static_cast<unsigned>(bytes / 2u)));
+    if (bytes >= 8 && (bytes % 4u == 0))
+        candidates.push_back(FixedVectorType::get(
+            Type::getInt32Ty(Ctx), static_cast<unsigned>(bytes / 4u)));
+    return candidates[rng.range(static_cast<std::uint32_t>(candidates.size()))];
 }
 
 bool needsCoveringInteger(Type *Ty) {
@@ -128,11 +151,11 @@ AllocaInst *createPunBuffer(Function &F, const Target &target) {
     return buffer;
 }
 
-PunResult createPunChain(Function &F, const Target &target) {
+PunResult createPunChain(Function &F, const Target &target, ir::IRRandom &rng) {
     Instruction &I = *target.inst;
     Type *Ty = I.getType();
     AllocaInst *buffer = createPunBuffer(F, target);
-    Type *altTy = alternateLoadType(Ty, target.bytes);
+    Type *altTy = alternateLoadType(Ty, target.bytes, rng);
 
     Instruction *InsertBefore = isa<PHINode>(I)
                                     ? &*I.getParent()->getFirstNonPHIIt()
@@ -210,7 +233,7 @@ bool typePunFunction(Function &F, const TypePunParams &params,
             break;
         if (!rng.chance(params.probability))
             continue;
-        PunResult result = createPunChain(F, target);
+        PunResult result = createPunChain(F, target, rng);
         replaceExternalUses(*target.inst, result);
         changed = true;
         ++emitted;

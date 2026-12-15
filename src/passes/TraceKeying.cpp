@@ -15,6 +15,7 @@
 #include "morok/passes/TraceKeying.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "morok/ir/InstUtil.hpp"
 
@@ -155,28 +156,15 @@ AllocaInst *createAccumulator(Function &F, ir::IRRandom &Rng) {
 
 std::uint64_t mix64Const(std::uint64_t State, std::uint64_t Tag,
                          std::uint64_t Salt) {
-    std::uint64_t X = State ^ Tag;
-    X += Salt;
-    X ^= X >> 33;
-    X *= 0xff51afd7ed558ccdULL;
-    X ^= X >> 29;
-    X *= 0xc4ceb9fe1a85ec53ULL;
-    return X;
+    return ir::MixRecipe64::fromSeed(Salt).eval((State ^ Tag) + Salt);
 }
 
 Value *mix64(IRBuilder<NoFolder> &B, Value *State, Value *Tag,
              std::uint64_t Salt, const char *Name = "morok.trace.edge.mix") {
     auto *I64 = B.getInt64Ty();
-    Value *X = B.CreateXor(State, Tag, Name);
-    X = B.CreateAdd(X, ConstantInt::get(I64, Salt), Name);
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 33)),
-                    Name);
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                    Name);
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                    Name);
-    return B.CreateMul(X, ConstantInt::get(I64, 0xc4ceb9fe1a85ec53ULL),
-                       Name);
+    Value *X = B.CreateAdd(B.CreateXor(State, Tag, Name),
+                           ConstantInt::get(I64, Salt), Name);
+    return ir::MixRecipe64::fromSeed(Salt).emit(B, X, Name);
 }
 
 // A swifterror pointer (a swifterror alloca or a swifterror argument) may only
@@ -470,14 +458,14 @@ Value *insertEdgeUpdate(Instruction &Term, AllocaInst *State,
 }
 
 void addExpectedIncoming(AllocaInst *State,
+                         ArrayRef<BasicBlock *> GuardOrder,
                          DenseMap<BasicBlock *, GuardedBlock> &Guards,
                          const DenseMap<BasicBlock *, std::uint64_t> &KeyOf,
                          ir::IRRandom &Rng) {
     DenseMap<Instruction *, Value *> EdgeValue;
 
-    for (auto &Pair : Guards) {
-        BasicBlock *Target = Pair.first;
-        PHINode *Expected = Pair.second.expected;
+    for (BasicBlock *Target : GuardOrder) {
+        PHINode *Expected = Guards[Target].expected;
         SmallVector<BasicBlock *, 8> Preds(predecessors(Target));
         for (BasicBlock *Pred : Preds) {
             Instruction *Term = Pred->getTerminator();
@@ -698,7 +686,7 @@ bool traceKeyFunction(Function &F, const TraceKeyParams &Params,
     for (BasicBlock *BB : Selected)
         Guards[BB] = splitWithGuard(BB, State, Latent, Rng);
 
-    addExpectedIncoming(State, Guards, KeyOf, Rng);
+    addExpectedIncoming(State, Selected, Guards, KeyOf, Rng);
     insertDelayedProbes(F, Latent, Guards, Rng);
     relaxMemoryAttrs(F);
     invalidateCallerEffects(F);

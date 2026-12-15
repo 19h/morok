@@ -7,6 +7,7 @@
 #include "morok/passes/IndirectBranch.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
@@ -103,17 +104,54 @@ Value *branchIndex(IRBuilder<> &B, CondBrInst *br,
 }
 
 Value *switchIndex(IRBuilder<> &B, SwitchInst *sw,
-                   const DenseMap<BasicBlock *, std::uint64_t> &ids) {
+                   const DenseMap<BasicBlock *, std::uint64_t> &ids,
+                   ir::IRRandom &rng) {
     auto *i64 = Type::getInt64Ty(B.getContext());
+    SmallVector<std::pair<ConstantInt *, BasicBlock *>, 16> cases;
+    for (auto &c : sw->cases())
+        cases.push_back({c.getCaseValue(), c.getCaseSuccessor()});
+    for (std::size_t i = cases.size(); i > 1; --i) {
+        const std::size_t j = rng.range(static_cast<std::uint32_t>(i));
+        std::swap(cases[i - 1], cases[j]);
+    }
     Value *idx = ConstantInt::get(i64, ids.lookup(sw->getDefaultDest()));
-    for (auto &c : sw->cases()) {
-        Value *match = B.CreateICmpEQ(sw->getCondition(), c.getCaseValue(),
+    for (const auto &[val, dest] : cases) {
+        Value *match = B.CreateICmpEQ(sw->getCondition(), val,
                                       "morok.indbr.case");
         idx = B.CreateSelect(
-            match, ConstantInt::get(i64, ids.lookup(c.getCaseSuccessor())), idx,
+            match, ConstantInt::get(i64, ids.lookup(dest)), idx,
             "morok.indbr.index");
     }
     return idx;
+}
+
+Value *maskIndex(IRBuilder<> &B, Module &M, Value *idx, ir::IRRandom &rng) {
+    auto *i64 = B.getInt64Ty();
+    const std::uint64_t key = rng.next() | 1ULL;
+    const unsigned codec = rng.range(3u);
+    Value *oz =
+        ir::emitOpaqueZero(B, M, rng, i64, idx, "morok.indbr.oz");
+    auto *keyGV = new GlobalVariable(
+        M, i64, /*isConstant=*/false, GlobalValue::PrivateLinkage,
+        ConstantInt::get(i64, key), "morok.indbr.key");
+    keyGV->setAlignment(Align(8));
+    auto *kLoad = B.CreateLoad(i64, keyGV, "morok.indbr.key.ld");
+    kLoad->setVolatile(true);
+    kLoad->setAlignment(Align(8));
+    Value *kConst = ConstantInt::get(i64, key);
+    if (codec == 0u) {
+        Value *enc = B.CreateXor(idx, kConst, "morok.indbr.idx.enc");
+        return B.CreateXor(B.CreateAdd(enc, oz, "morok.indbr.idx.ent"), kLoad,
+                           "morok.indbr.idx.dec");
+    }
+    if (codec == 1u) {
+        Value *enc = B.CreateAdd(idx, kConst, "morok.indbr.idx.enc");
+        return B.CreateSub(B.CreateXor(enc, oz, "morok.indbr.idx.ent"), kLoad,
+                           "morok.indbr.idx.dec");
+    }
+    Value *enc = B.CreateSub(idx, kConst, "morok.indbr.idx.enc");
+    return B.CreateAdd(B.CreateXor(enc, oz, "morok.indbr.idx.ent"), kLoad,
+                       "morok.indbr.idx.dec");
 }
 
 } // namespace
@@ -162,7 +200,8 @@ bool indirectBranchFunction(Function &F, const IndirParams &params,
         if (auto *br = dyn_cast<CondBrInst>(target.term))
             idx = branchIndex(B, br, ids);
         else
-            idx = switchIndex(B, cast<SwitchInst>(target.term), ids);
+            idx = switchIndex(B, cast<SwitchInst>(target.term), ids, rng);
+        idx = maskIndex(B, M, idx, rng);
 
         Value *slot = B.CreateInBoundsGEP(
             arrTy, table, {ConstantInt::get(i64, 0), idx}, "morok.indbr.slot");

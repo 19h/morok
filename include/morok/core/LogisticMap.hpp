@@ -37,34 +37,48 @@ inline constexpr std::uint32_t kDefaultSeed = 0x4B1D;
 /// Default number of warm-up iterations to skip the initial transient.
 inline constexpr std::uint32_t kDefaultWarmup = 64;
 
-/// One deterministic logistic-map iteration in Q16 fixed point.
-///
-/// Pure and total: the input is taken modulo 2^16, an all-zero state is mapped
-/// to `kInputGuard`, and a zero result is mapped to `kOutputGuard`, so the
-/// orbit never collapses.  Output is always in [1, 65533].
-constexpr std::uint32_t step(std::uint32_t x) noexcept {
+/// Parameterized Q16 logistic-map schedule so each function/build can avoid
+/// static constants (`0x1337` / `0xC0DE` / `65533`) while staying in the
+/// chaotic regime (r ∈ [3.967, 3.9999]).
+struct LogisticParams {
+    std::uint64_t rScaled = kRScaled;     ///< in [65000, 65535]
+    std::uint32_t inputGuard = kInputGuard;  ///< non-zero in [1, 65535]
+    std::uint32_t outputGuard = kOutputGuard; ///< non-zero in [1, 65535]
+};
+
+/// Parameterized logistic-map step in Q16 fixed point.
+constexpr std::uint32_t step(std::uint32_t x,
+                             const LogisticParams &p) noexcept {
     std::uint64_t xc = x & 0xFFFFu;
     if (xc == 0)
-        xc = kInputGuard;
-    const std::uint64_t inv = kOne - xc; // (1 - x) in Q16
-    const std::uint64_t prod = xc * inv; // Q32 product
+        xc = (p.inputGuard & 0xFFFFu) ? (p.inputGuard & 0xFFFFu) : 1u;
+    const std::uint64_t inv = kOne - xc;
+    const std::uint64_t prod = xc * inv;
     const std::uint32_t next =
-        static_cast<std::uint32_t>((prod * kRScaled) >> 30);
-    return next ? next : kOutputGuard;
+        static_cast<std::uint32_t>((prod * p.rScaled) >> 30);
+    const std::uint32_t og =
+        (p.outputGuard & 0xFFFFu) ? (p.outputGuard & 0xFFFFu) : 1u;
+    return next ? next : og;
+}
+
+/// One deterministic logistic-map iteration in Q16 fixed point (default params).
+constexpr std::uint32_t step(std::uint32_t x) noexcept {
+    return step(x, LogisticParams{});
 }
 
 /// Iterate `step` `count` times starting from `x`.
-constexpr std::uint32_t warmup(std::uint32_t x, std::uint32_t count) noexcept {
+constexpr std::uint32_t warmup(std::uint32_t x, std::uint32_t count,
+                               const LogisticParams &p = {}) noexcept {
     for (std::uint32_t i = 0; i < count; ++i)
-        x = step(x);
+        x = step(x, p);
     return x;
 }
 
 /// Compile-time correction constant so that, at runtime,
-///     step(case_i) XOR correction(case_i, case_j) == case_j.
-constexpr std::uint32_t correction(std::uint32_t case_i,
-                                   std::uint32_t case_j) noexcept {
-    return step(case_i) ^ case_j;
+///     step(case_i, p) XOR correction(case_i, case_j, p) == case_j.
+constexpr std::uint32_t correction(std::uint32_t case_i, std::uint32_t case_j,
+                                   const LogisticParams &p = {}) noexcept {
+    return step(case_i, p) ^ case_j;
 }
 
 } // namespace morok::core::chaos

@@ -6,6 +6,7 @@
 
 #include "morok/passes/SealedBlob.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -38,7 +39,6 @@ constexpr StringLiteral kCipherPrefix = "morok.sealed.cipher.";
 constexpr StringLiteral kOpenPrefix = "morok.sealed.open.";
 constexpr StringLiteral kTagSinkPrefix = "morok.sealed.tag.sink.";
 constexpr std::uint64_t kDefaultMaxBlobBytes = 64 * 1024;
-constexpr std::uint64_t kRuntimeTagDomain = 0x6d726b3574397362ULL;
 
 struct RewriteSite {
     Instruction *inst = nullptr;
@@ -51,6 +51,13 @@ struct BlobPlan {
     std::uint64_t key = 0;
     std::uint64_t salt0 = 0;
     std::uint64_t salt1 = 0;
+    std::uint64_t tag_domain = 0;
+    std::uint64_t tag_mul = 1;
+    std::uint64_t env_salt = 0;
+    unsigned idx_shift = 17;
+    unsigned tag_shift = 11;
+    ir::MixRecipe64 ks_mixer{};
+    ir::MixRecipe64 tag_mixer{};
     std::uint32_t id = 0;
     std::uint32_t magic_bytes = 0;
     GlobalVariable *magic_sink = nullptr;
@@ -62,35 +69,23 @@ bool hasSource(const SealedBlobParams &Params, StringRef Source) {
                      Source) != Params.key_sources.end();
 }
 
-std::uint64_t mix64(std::uint64_t X, std::uint64_t Salt) {
-    X += Salt;
-    X ^= X >> 33;
-    X *= 0xff51afd7ed558ccdULL;
-    X ^= X >> 29;
-    X *= 0xc4ceb9fe1a85ec53ULL;
-    return X ^ (X >> 32);
+std::uint64_t mix64(const ir::MixRecipe64 &Mixer, std::uint64_t X,
+                    std::uint64_t Salt) {
+    return Mixer.eval(X + Salt);
 }
 
-Value *mix64(IRBuilderBase &B, Value *X, std::uint64_t Salt,
-             const Twine &Name) {
+Value *mix64(IRBuilderBase &B, const ir::MixRecipe64 &Mixer, Value *X,
+             std::uint64_t Salt, const Twine &Name) {
     auto *I64 = B.getInt64Ty();
     X = B.CreateAdd(X, ConstantInt::get(I64, Salt), Name + ".add");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 33)),
-                    Name + ".fold33");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                    Name + ".mul0");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                    Name + ".fold29");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xc4ceb9fe1a85ec53ULL),
-                    Name + ".mul1");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 32)),
-                       Name + ".fold32");
+    return Mixer.emit(B, X, Name);
 }
 
 std::uint8_t keystreamByte(const BlobPlan &Plan, std::uint64_t Index) {
     std::uint64_t X = Plan.key ^ (Index * (Plan.salt0 | 1ULL));
-    X ^= Plan.salt1 + (Index << 17);
-    return static_cast<std::uint8_t>(mix64(X, Plan.salt0 ^ Plan.salt1));
+    X ^= Plan.salt1 + (Index << Plan.idx_shift);
+    return static_cast<std::uint8_t>(
+        mix64(Plan.ks_mixer, X, Plan.salt0 ^ Plan.salt1));
 }
 
 Value *emitKeystreamByte(IRBuilderBase &B, const BlobPlan &Plan, Value *Key,
@@ -99,31 +94,30 @@ Value *emitKeystreamByte(IRBuilderBase &B, const BlobPlan &Plan, Value *Key,
     Value *IdxMix = B.CreateMul(Index, ConstantInt::get(I64, Plan.salt0 | 1ULL),
                                 "morok.sealed.ks.idx");
     Value *X = B.CreateXor(Key, IdxMix, "morok.sealed.ks.seed");
-    Value *Shifted =
-        B.CreateShl(Index, ConstantInt::get(I64, 17), "morok.sealed.ks.shift");
+    Value *Shifted = B.CreateShl(Index, ConstantInt::get(I64, Plan.idx_shift),
+                                 "morok.sealed.ks.shift");
     X = B.CreateXor(X,
                     B.CreateAdd(ConstantInt::get(I64, Plan.salt1), Shifted,
                                 "morok.sealed.ks.salt"),
                     "morok.sealed.ks.input");
-    X = mix64(B, X, Plan.salt0 ^ Plan.salt1, "morok.sealed.ks.mix");
+    X = mix64(B, Plan.ks_mixer, X, Plan.salt0 ^ Plan.salt1,
+              "morok.sealed.ks.mix");
     return B.CreateTrunc(X, B.getInt8Ty(), "morok.sealed.ks.byte");
 }
 
 Value *emitRuntimeTagByte(IRBuilderBase &B, const BlobPlan &Plan, Value *Seed,
                           Value *Index) {
     auto *I64 = B.getInt64Ty();
-    Value *IdxA = B.CreateMul(
-        Index,
-        ConstantInt::get(I64, (Plan.salt1 ^ 0xA24BAED4963EE407ULL) | 1ULL),
-        "morok.sealed.tag.idx.a");
-    Value *IdxB =
-        B.CreateAdd(B.CreateShl(Index, ConstantInt::get(I64, 11),
-                                "morok.sealed.tag.idx.shl"),
-                    ConstantInt::get(I64, Plan.salt0 ^ kRuntimeTagDomain),
-                    "morok.sealed.tag.idx.b");
+    Value *IdxA = B.CreateMul(Index, ConstantInt::get(I64, Plan.tag_mul | 1ULL),
+                              "morok.sealed.tag.idx.a");
+    Value *IdxB = B.CreateAdd(
+        B.CreateShl(Index, ConstantInt::get(I64, Plan.tag_shift),
+                    "morok.sealed.tag.idx.shl"),
+        ConstantInt::get(I64, Plan.salt0 ^ Plan.tag_domain),
+        "morok.sealed.tag.idx.b");
     Value *X = B.CreateXor(Seed, IdxA, "morok.sealed.tag.seed");
     X = B.CreateXor(X, IdxB, "morok.sealed.tag.input");
-    X = mix64(B, X, Plan.salt0 + Plan.salt1 + kRuntimeTagDomain,
+    X = mix64(B, Plan.tag_mixer, X, Plan.salt0 + Plan.salt1 + Plan.tag_domain,
               "morok.sealed.tag.kdf");
     return B.CreateTrunc(X, B.getInt8Ty(), "morok.sealed.tag.byte");
 }
@@ -353,8 +347,7 @@ Function *defineAccessor(Module &M, const BlobPlan &Plan,
         Dynamic = EB.CreateXor(
             Dynamic,
             runtime_seal::emitKdf64(EB, Delta,
-                                    Plan.salt0 ^ Plan.salt1 ^
-                                        0xE47C9143B51D6F2AULL,
+                                    Plan.salt0 ^ Plan.salt1 ^ Plan.env_salt,
                                     "morok.sealed.env.kdf"),
             "morok.sealed.env.key");
     }
@@ -375,11 +368,12 @@ Function *defineAccessor(Module &M, const BlobPlan &Plan,
             Value *SeedInput = EB.CreateXor(
                 Root,
                 ConstantInt::get(
-                    I64, kRuntimeTagDomain ^
+                    I64, Plan.tag_domain ^
                              (static_cast<std::uint64_t>(Plan.id) << 32) ^
                              Plan.salt1),
                 "morok.sealed.tag.root.mix");
-            TagSeed = mix64(EB, SeedInput, Plan.salt0 ^ kRuntimeTagDomain,
+            TagSeed = mix64(EB, Plan.tag_mixer, SeedInput,
+                            Plan.salt0 ^ Plan.tag_domain,
                             "morok.sealed.tag.seed.kdf");
         } else {
             TagSeed = ConstantInt::get(I64, 0);
@@ -469,7 +463,7 @@ Function *defineAccessor(Module &M, const BlobPlan &Plan,
     IRBuilder<> DB(Done);
     if (Plan.magic_sink && NextTagDiff) {
         Value *SinkWord = runtime_seal::emitKdf64(
-            DB, NextTagDiff, Plan.salt0 ^ Plan.salt1 ^ kRuntimeTagDomain,
+            DB, NextTagDiff, Plan.salt0 ^ Plan.salt1 ^ Plan.tag_domain,
             "morok.sealed.tag.poison");
         auto *SinkStore = DB.CreateStore(SinkWord, Plan.magic_sink);
         SinkStore->setVolatile(true);
@@ -509,6 +503,13 @@ bool collectPlan(GlobalVariable &GV, const SealedBlobParams &Params,
     Out.key = Rng.next();
     Out.salt0 = Rng.next() | 1ULL;
     Out.salt1 = Rng.next() | 1ULL;
+    Out.tag_domain = Rng.next();
+    Out.tag_mul = Rng.next() | 1ULL;
+    Out.env_salt = Rng.next();
+    Out.idx_shift = 5u + Rng.range(23u);
+    Out.tag_shift = 5u + Rng.range(23u);
+    Out.ks_mixer = ir::MixRecipe64::generate(Rng);
+    Out.tag_mixer = ir::MixRecipe64::generate(Rng);
     Out.id = Id;
     Out.sites = std::move(Sites);
     return true;

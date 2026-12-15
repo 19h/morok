@@ -144,8 +144,18 @@ TEST_CASE("decoyStringsModule emits private constant plaintext decoy strings") {
     }
     CHECK(strGlobals >= 1);
 
-    // Every decoy theme references the fictional "sve" tool in plaintext.
-    CHECK(hasReadableByteString(*M, "sve"));
+    // Every decoy string is non-empty printable ASCII, and themes vary across
+    // builds rather than pinning a single static tool name.
+    bool sawNonEmptyString = false;
+    for (GlobalVariable &G : M->globals()) {
+        if (!G.getName().starts_with("morok.decoy.str."))
+            continue;
+        auto *CDA = dyn_cast<ConstantDataArray>(G.getInitializer());
+        REQUIRE(CDA);
+        if (CDA->isCString() && !CDA->getAsCString().empty())
+            sawNonEmptyString = true;
+    }
+    CHECK(sawNonEmptyString);
 
     CHECK_FALSE(verifyModule(*M));
 }

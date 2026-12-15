@@ -117,10 +117,13 @@ TEST_CASE("chaosStateMachineFunction flattens a multi-block function and stays "
     CHECK(F->size() > blocksBefore);
     CHECK(countBinops(*F) > binopsBefore);
 
-    // Flattener backbone: a state slot, a single dispatch switch, its load.
+    // Flattener backbone: a state slot, dispatch switch(es) (single or 2-level
+    // split), and state load.
     CHECK(countNamedAllocas(*F, "fla.state") >= 1u);
     CHECK(hasBlockNamed(*F, "fla.dispatch"));
-    CHECK(countOpcode(*M, Instruction::Switch) == 1u);
+    const std::size_t switches = countOpcode(*M, Instruction::Switch);
+    CHECK(switches >= 1u);
+    CHECK(switches <= 2u);
     CHECK(countNamedInstructions(*F, "fla.cur") >= 1u);
 
     // CSM step: each rewritten block loads the state ("csm.cur") and telescopes
@@ -185,8 +188,10 @@ TEST_CASE("chaosStateMachineFunction TFunction generator emits t-function step "
     REQUIRE(orI);
     CHECK(instructionHasConstantOperand(orI, tfConst));
 
-    // Still a flattened function: dispatch switch, telescoping XOR, valid IR.
-    CHECK(countOpcode(*M, Instruction::Switch) == 1u);
+    // Still a flattened function: dispatch switch(es), telescoping XOR, valid IR.
+    const std::size_t switches = countOpcode(*M, Instruction::Switch);
+    CHECK(switches >= 1u);
+    CHECK(switches <= 2u);
     CHECK(countOpcode(*M, Instruction::Xor) >= 1u);
     CHECK_FALSE(verifyModule(*M));
 }
@@ -203,9 +208,11 @@ TEST_CASE("chaosStateMachineFunction routes switch terminators through the "
     CHECK(morok::passes::chaosStateMachineFunction(*F, {}, rng));
 
     CHECK(F->size() > blocksBefore);
-    // The original multi-way switch is replaced by ICmp arms; the only switch
-    // left is the dispatcher.
-    CHECK(countOpcode(*M, Instruction::Switch) == 1u);
+    // The original multi-way switch is replaced by ICmp arms; only dispatcher
+    // switch(es) remain (1 for single dispatch, 2 for 2-level split dispatch).
+    const std::size_t switches = countOpcode(*M, Instruction::Switch);
+    CHECK(switches >= 1u);
+    CHECK(switches <= 2u);
     CHECK(countOpcode(*M, Instruction::ICmp) >= 1u);
     // Multi-arm corrections are selected per taken edge.
     CHECK(countOpcode(*M, Instruction::Select) >= 1u);

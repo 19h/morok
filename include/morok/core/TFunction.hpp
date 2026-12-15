@@ -63,6 +63,32 @@ constexpr std::uint64_t advance(std::uint64_t x, std::uint32_t count,
     return x;
 }
 
+/// Generalized Klimov-Shamir full-period T-function parameters:
+///   step(x) = x + (((a * x * x + b * x) | C)) mod 2^bits
+/// For any odd `a`, even `b` (multiple of 4), and `C ≡ 5 or 7 (mod 8)`, the
+/// mapping remains a single 2^bits cycle (preserving Klimov-Shamir's local
+/// mod-8 criterion).
+struct TFuncParams {
+    std::uint64_t a = 1;       ///< odd quadratic coefficient
+    std::uint64_t b = 0;       ///< multiple-of-4 linear coefficient
+    std::uint64_t c = kDefaultC; ///< C ≡ 5 or 7 (mod 8)
+};
+
+constexpr std::uint64_t stepPoly(std::uint64_t x, unsigned bits,
+                                 const TFuncParams &p) noexcept {
+    const std::uint64_t m = detail::widthMask(bits);
+    const std::uint64_t xc = x & m;
+    const std::uint64_t poly =
+        ((p.a & m) * xc * xc + (p.b & m) * xc) & m;
+    return (xc + (poly | (p.c & m))) & m;
+}
+
+constexpr std::uint64_t correctionPoly(std::uint64_t encodedI,
+                                       std::uint64_t idJ, unsigned bits,
+                                       const TFuncParams &p) noexcept {
+    return stepPoly(encodedI, bits, p) ^ (idJ & detail::widthMask(bits));
+}
+
 /// Compile-time transition correction for dispatcher edges:
 /// step(encodedI) ^ correction(encodedI,idJ) == idJ.
 constexpr std::uint64_t correction(std::uint64_t encodedI, std::uint64_t idJ,

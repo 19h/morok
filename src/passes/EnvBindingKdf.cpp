@@ -6,6 +6,8 @@
 
 #include "morok/passes/EnvBindingKdf.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "morok/passes/RuntimeSeal.hpp"
 #include "morok/runtime/PlatformRuntime.hpp"
 
@@ -94,17 +96,7 @@ Value *mix64(IRBuilderBase &B, Value *X, std::uint64_t Salt,
              const Twine &Name) {
     auto *I64 = B.getInt64Ty();
     X = B.CreateXor(X, ConstantInt::get(I64, Salt), Name + ".salt");
-    X = B.CreateAdd(rotl64(B, X, 19, Name + ".r0"),
-                    ConstantInt::get(I64, 0xD1B54A32D192ED03ULL),
-                    Name + ".bias0");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 37)),
-                    Name + ".fold37");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0x9FB21C651E98DF25ULL),
-                    Name + ".mul0");
-    X = B.CreateXor(X, rotl64(B, X, 23, Name + ".r1"), Name + ".foldrot");
-    X = B.CreateMul(X, ConstantInt::get(I64, (Salt | 1ULL)), Name + ".mul1");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                       Name + ".fold29");
+    return ir::MixRecipe64::fromSeed(Salt).emit(B, X, Name);
 }
 
 std::optional<std::uint64_t> parseExpectedDigest(StringRef Text) {
@@ -166,7 +158,7 @@ Value *canonicalByte(IRBuilder<> &B, Value *Byte, bool Canonicalize,
 }
 
 bool defineFeed(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
-                bool Canonicalize, bool VirtualizeHelpers) {
+                bool Canonicalize, bool VirtualizeHelpers, ir::IRRandom &Rng) {
     LLVMContext &Ctx = M.getContext();
     auto *I8 = Type::getInt8Ty(Ctx);
     auto *I64 = Type::getInt64Ty(Ctx);
@@ -217,12 +209,13 @@ bool defineFeed(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
     Value *NormByte =
         canonicalByte(LB, Byte, Canonicalize, UseByte, "morok.envbind.feed");
     Value *Byte64 = LB.CreateZExt(NormByte, I64, "morok.envbind.feed.byte64");
+    const std::uint64_t FeedSalt = Rng.next();
+    const unsigned IdxRot = 1u + Rng.range(62u);
     Value *Input = LB.CreateAdd(Acc, Domain, "morok.envbind.feed.domain");
-    Input = LB.CreateXor(Input, rotl64(LB, I, 7, "morok.envbind.feed.idx"),
+    Input = LB.CreateXor(Input, rotl64(LB, I, IdxRot, "morok.envbind.feed.idx"),
                          "morok.envbind.feed.index");
     Input = LB.CreateXor(Input, Byte64, "morok.envbind.feed.input");
-    Value *Mixed =
-        mix64(LB, Input, 0xC3A5C85C97CB3127ULL, "morok.envbind.feed.mix");
+    Value *Mixed = mix64(LB, Input, FeedSalt, "morok.envbind.feed.mix");
     Value *NextAcc =
         LB.CreateSelect(UseByte, Mixed, Acc, "morok.envbind.feed.next.acc");
     Value *NextI =
@@ -257,7 +250,7 @@ bool defineFeed(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
 bool defineFinish(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
                   GlobalVariable *DoneFlag, std::uint64_t ExpectedDigest,
                   std::uint32_t MinFactors, bool BindToRuntimeSeal,
-                  bool VirtualizeHelpers) {
+                  bool VirtualizeHelpers, ir::IRRandom &Rng) {
     LLVMContext &Ctx = M.getContext();
     auto *I64 = Type::getInt64Ty(Ctx);
     auto *Ty = FunctionType::get(Type::getVoidTy(Ctx), {I64},
@@ -303,9 +296,10 @@ bool defineFinish(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
                                  "morok.envbind.finish.missing.domain");
     Missing = B.CreateXor(Missing, MaskLoad,
                           "morok.envbind.finish.missing.mask");
-    Missing =
-        mix64(B, Missing, 0xDB4F0B9175AE2165ULL,
-              "morok.envbind.finish.missing");
+    const std::uint64_t MissingSalt = Rng.next();
+    const std::uint64_t SealSalt = Rng.next();
+    const std::uint64_t ScrubSalt = Rng.next();
+    Missing = mix64(B, Missing, MissingSalt, "morok.envbind.finish.missing");
     Missing = B.CreateOr(Missing, ConstantInt::get(I64, 1),
                          "morok.envbind.finish.missing.nonzero");
     Value *Contribution =
@@ -313,11 +307,10 @@ bool defineFinish(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
                        "morok.envbind.finish.contribution");
     if (BindToRuntimeSeal)
         runtime_seal::foldWord(B, runtime_seal::kEnvBindingChannel,
-                               Contribution, 0xB8C4F1E35A7C2D19ULL,
+                               Contribution, SealSalt,
                                "morok.envbind.finish.seal");
     Value *Scrub =
-        mix64(B, Contribution, 0xA0761D6478BD642FULL,
-              "morok.envbind.finish.scrub");
+        mix64(B, Contribution, ScrubSalt, "morok.envbind.finish.scrub");
     auto *StoreAccum = B.CreateStore(Scrub, Accum);
     StoreAccum->setVolatile(true);
     StoreAccum->setAlignment(Align(8));
@@ -341,19 +334,28 @@ Value *emitPathBuffer(IRBuilder<> &B, StringRef Path, std::uint64_t Salt,
     auto *ArrTy = ArrayType::get(I8, Path.size() + 1);
     AllocaInst *Slot = B.CreateAlloca(ArrTy, nullptr, Name + ".path");
     AllocaInst *MaskSlot = B.CreateAlloca(I8, nullptr, Name + ".path.mask");
+    const auto PathMixer = ir::MixRecipe64::fromSeed(Salt);
+    const std::uint8_t Bias = static_cast<std::uint8_t>(Salt ^ (Salt >> 32));
+    const std::uint8_t Stride =
+        static_cast<std::uint8_t>((Salt >> 16) | 1u);
+    const bool UseAdd = (Salt & 1u) != 0;
     for (std::uint64_t I = 0; I <= Path.size(); ++I) {
         const auto Raw =
             static_cast<std::uint8_t>(I < Path.size() ? Path[I] : 0);
         const auto Mask = static_cast<std::uint8_t>(
-            (Salt >> ((I % 8) * 8)) ^ (0x9Du + I * 37u));
+            PathMixer.eval(Salt + I) ^ (Bias + I * Stride));
         auto *MaskStore = B.CreateStore(ConstantInt::get(I8, Mask), MaskSlot);
         MaskStore->setVolatile(true);
         MaskStore->setAlignment(Align(1));
         auto *MaskLoad = B.CreateLoad(I8, MaskSlot, Name + ".path.mask.load");
         MaskLoad->setVolatile(true);
         MaskLoad->setAlignment(Align(1));
-        Value *Decoded = B.CreateXor(ConstantInt::get(I8, Raw ^ Mask),
-                                     MaskLoad, Name + ".path.dec");
+        Value *Decoded =
+            UseAdd ? B.CreateSub(ConstantInt::get(
+                                     I8, static_cast<std::uint8_t>(Raw + Mask)),
+                                 MaskLoad, Name + ".path.dec")
+                   : B.CreateXor(ConstantInt::get(I8, Raw ^ Mask), MaskLoad,
+                                 Name + ".path.dec");
         Value *Ptr = B.CreateInBoundsGEP(
             ArrTy, Slot, {ConstantInt::get(I64, 0), ConstantInt::get(I64, I)},
             Name + ".path.ptr");
@@ -533,10 +535,10 @@ bool envBindingKdfModule(Module &M, const EnvBindingKdfParams &Params,
 
     bool Changed = false;
     Changed |= defineFeed(M, Accum, Mask, Canonicalize,
-                          Params.virtualize_helpers);
+                          Params.virtualize_helpers, Rng);
     Changed |= defineFinish(M, Accum, Mask, Done, ExpectedDigest, MinFactors,
                             Params.bind_to_runtime_seal,
-                            Params.virtualize_helpers);
+                            Params.virtualize_helpers, Rng);
 
     bool Collected = false;
     if (Params.mode != "feed_api" && supportsLinuxCollector(M)) {

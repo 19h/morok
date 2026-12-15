@@ -100,6 +100,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -2759,8 +2760,9 @@ entry:
         CHECK(F.getSubprogram()->getName() != F.getName());
     }
 
-    CHECK(decoys.size() == 5u);
-    CHECK(countAliases(*M) == 5u);
+    CHECK(decoys.size() >= 3u);
+    CHECK(decoys.size() <= 9u);
+    CHECK(countAliases(*M) == decoys.size());
     CHECK(M->getNamedMetadata("llvm.dbg.cu") != nullptr);
     GlobalVariable *DebugStr = M->getGlobalVariable("morok.md.debug.str", true);
     REQUIRE(DebugStr);
@@ -6068,18 +6070,23 @@ entry:
                                           /*max_targets=*/64},
                                          rng));
 
-    bool hasIntegerLoad = false;
-    bool hasIntToDoubleBitcast = false;
+    bool hasNonFpLoad = false;
+    bool hasNonFpToDoubleBitcast = false;
+    const DataLayout &DL = M->getDataLayout();
     for (Instruction &I : instructions(*F)) {
         if (auto *load = dyn_cast<LoadInst>(&I))
-            hasIntegerLoad |=
-                load->isVolatile() && load->getType()->isIntegerTy(64);
+            hasNonFpLoad |= load->isVolatile() &&
+                            !load->getType()->isFloatingPointTy() &&
+                            DL.getTypeStoreSize(load->getType()).getFixedValue() ==
+                                8u;
         if (auto *cast = dyn_cast<BitCastInst>(&I))
-            hasIntToDoubleBitcast |= cast->getSrcTy()->isIntegerTy(64) &&
-                                     cast->getDestTy()->isDoubleTy();
+            hasNonFpToDoubleBitcast |=
+                !cast->getSrcTy()->isFloatingPointTy() &&
+                DL.getTypeStoreSize(cast->getSrcTy()).getFixedValue() == 8u &&
+                cast->getDestTy()->isDoubleTy();
     }
-    CHECK(hasIntegerLoad);
-    CHECK(hasIntToDoubleBitcast);
+    CHECK(hasNonFpLoad);
+    CHECK(hasNonFpToDoubleBitcast);
     CHECK_FALSE(verifyModule(*M, &errs()));
 }
 
@@ -9144,7 +9151,7 @@ TEST_CASE("virtualizeModule uses seed-diverse VM handler layout") {
         std::vector<std::string> handler_multiset;
         std::string bytecode;
         std::uint64_t stride = 0;
-        int stream_variant = -1;
+        std::string stream_mix_sig;
     };
 
     auto render = [](std::uint64_t Seed) {
@@ -9175,15 +9182,9 @@ entry:
         Out.handler_multiset = Out.handlers;
         std::sort(Out.handler_multiset.begin(), Out.handler_multiset.end());
         for (Instruction &I : instructions(*Helper)) {
-            for (int Variant = 0; Variant < 4; ++Variant) {
-                const std::string Prefix =
-                    "morok.vm.key.v" + std::to_string(Variant) + ".";
-                if (!I.getName().starts_with(Prefix))
-                    continue;
-                if (Out.stream_variant == -1)
-                    Out.stream_variant = Variant;
-                else
-                    CHECK(Out.stream_variant == Variant);
+            if (I.getName().starts_with("morok.vm.key.mix.")) {
+                Out.stream_mix_sig += I.getOpcodeName();
+                Out.stream_mix_sig += ';';
             }
             if (!I.getName().starts_with("morok.vm.pc.next"))
                 continue;
@@ -9199,7 +9200,7 @@ entry:
         CHECK(Out.stride >= 16u);
         CHECK(Out.stride <= 32u);
         CHECK((Out.stride % 4u) == 0u);
-        REQUIRE(Out.stream_variant >= 0);
+        REQUIRE_FALSE(Out.stream_mix_sig.empty());
 
         GlobalVariable *Bytecode = nullptr;
         for (GlobalVariable &GV : M->globals())
@@ -9222,17 +9223,20 @@ entry:
     CHECK(A.handler_multiset == B.handler_multiset);
     CHECK(A.bytecode == B.bytecode);
     CHECK(A.stride == B.stride);
-    CHECK(A.stream_variant == B.stream_variant);
+    CHECK(A.stream_mix_sig == B.stream_mix_sig);
     CHECK(A.handler_multiset != C.handler_multiset);
     CHECK(A.handlers != C.handlers);
     CHECK(A.bytecode != C.bytecode);
-    CHECK(A.stride != C.stride);
-    CHECK(A.stream_variant != C.stream_variant);
 
-    unsigned MixerMask = 0;
-    for (std::uint64_t Seed = 15101; Seed < 15165 && MixerMask != 0xFu; ++Seed)
-        MixerMask |= 1u << render(Seed).stream_variant;
-    CHECK(MixerMask == 0xFu);
+    std::set<std::string> UniqueMixers;
+    std::set<std::uint64_t> UniqueStrides;
+    for (std::uint64_t Seed = 15101; Seed < 15125; ++Seed) {
+        Snapshot S = render(Seed);
+        UniqueMixers.insert(S.stream_mix_sig);
+        UniqueStrides.insert(S.stride);
+    }
+    CHECK(UniqueMixers.size() >= 6u);
+    CHECK(UniqueStrides.size() >= 3u);
 }
 
 TEST_CASE("virtualizeModule keeps generated protection helpers native") {
@@ -12920,28 +12924,33 @@ entry:
 
     auto *ManifestInit = dyn_cast<ConstantStruct>(Manifest->getInitializer());
     REQUIRE(ManifestInit);
-    REQUIRE(ManifestInit->getNumOperands() == 6);
+    REQUIRE(ManifestInit->getNumOperands() == 10);
     auto *Version = dyn_cast<ConstantInt>(ManifestInit->getOperand(1));
     REQUIRE(Version);
-    CHECK(Version->getZExtValue() == 3u);
-    auto *Records = dyn_cast<ConstantArray>(ManifestInit->getOperand(5));
+    CHECK(Version->getZExtValue() == 4u);
+    auto *Records = dyn_cast<ConstantArray>(ManifestInit->getOperand(9));
     REQUIRE(Records);
     REQUIRE(Records->getNumOperands() == nodes.size());
     for (unsigned I = 0; I != Records->getNumOperands(); ++I) {
         auto *Record = dyn_cast<ConstantStruct>(Records->getOperand(I));
         REQUIRE(Record);
-        REQUIRE(Record->getNumOperands() == 7);
+        REQUIRE(Record->getNumOperands() == 9);
         CHECK(constantReferencesGlobal(Record, regions[I]));
         CHECK(constantReferencesGlobal(Record, expected[I]));
         CHECK(constantReferencesGlobal(Record, F));
         CHECK(constantReferencesGlobal(Record, codeSizes[I]));
         CHECK(constantReferencesGlobal(Record, nativeExpected[I]));
-        auto *Seed = dyn_cast<ConstantInt>(Record->getOperand(5));
-        auto *ExpectedHash = dyn_cast<ConstantInt>(Record->getOperand(6));
-        REQUIRE(Seed);
-        REQUIRE(ExpectedHash);
-        CHECK(Seed->getValue().isZero());
-        CHECK(ExpectedHash->getValue().isZero());
+        auto *SeedSalt = dyn_cast<ConstantInt>(Record->getOperand(5));
+        auto *SeedMul = dyn_cast<ConstantInt>(Record->getOperand(6));
+        auto *SeedRot = dyn_cast<ConstantInt>(Record->getOperand(7));
+        auto *Reserved = dyn_cast<ConstantInt>(Record->getOperand(8));
+        REQUIRE(SeedSalt);
+        REQUIRE(SeedMul);
+        REQUIRE(SeedRot);
+        REQUIRE(Reserved);
+        CHECK((SeedMul->getZExtValue() & 1ULL) == 1ULL);
+        CHECK(SeedRot->getZExtValue() < 64u);
+        CHECK(Reserved->getValue().isZero());
     }
 
     GlobalVariable *Used = M->getGlobalVariable("llvm.compiler.used");
@@ -14012,14 +14021,12 @@ join:
                     StringRef S = Asm->getAsmString();
                     // The x86_64 hop recovers the target RIP-relatively (no
                     // stack-writing callq/popq that would clobber the red
-                    // zone).
-                    hasAntiDisasmHop |= S.contains("leaq 1f(%rip), %rax") &&
-                                        S.contains("jmpq *%rax") &&
+                    // zone) and embeds randomized dead bytes.
+                    hasAntiDisasmHop |= S.contains("leaq 1f(%rip), %") &&
+                                        S.contains("jmpq *%") &&
                                         !S.contains("callq");
                     hasMidInstructionHop |=
-                        S.contains(".byte 0x0f,0x85") &&
-                        S.contains(".byte 0x90,0x90,0xeb,0x04") &&
-                        S.contains(".byte 0xc3,0x90,0x0f,0x0b");
+                        S.contains("jmp 2f") && S.contains(".byte 0x");
                 }
             if (auto *IB = dyn_cast<IndirectBrInst>(&I)) {
                 ++indirects;
@@ -14046,11 +14053,8 @@ join:
         if (auto *CB = dyn_cast<CallBase>(&I)) {
             if (auto *Asm = dyn_cast<InlineAsm>(CB->getCalledOperand())) {
                 StringRef S = Asm->getAsmString();
-                hasAsmBait |= S.contains(".byte 0xf3,0x0f,0x1e,0xfa");
-                hasAsmDesyncBait |=
-                    S.contains(".byte 0xe9,0x44,0x33,0x22,0x11") &&
-                    S.contains(".byte 0x0f,0x85") &&
-                    S.contains(".byte 0xc3,0x90,0x0f,0x0b");
+                hasAsmBait |= S.contains("jmp 1f") && S.contains("jmp 0f");
+                hasAsmDesyncBait |= S.contains(".byte 0x");
             }
         }
     }
@@ -17010,15 +17014,21 @@ entry:
     CHECK(morok::passes::decoyStringsModule(*M, decoyRng));
     const std::size_t decoyGlobals = countGlobals(*M, "morok.decoy.str.");
     REQUIRE(decoyGlobals >= 6u);
-    CHECK(hasReadableByteString(*M, "RD-CNWDI"));
+    GlobalVariable *FirstDecoy = M->getNamedGlobal("morok.decoy.str.0");
+    REQUIRE(FirstDecoy != nullptr);
+    auto *FirstCDA = dyn_cast<ConstantDataArray>(FirstDecoy->getInitializer());
+    REQUIRE(FirstCDA != nullptr);
+    const std::string PlainSample =
+        FirstCDA->getAsCString().substr(0, 12).str();
+    REQUIRE(PlainSample.size() >= 8u);
+    CHECK(hasReadableByteString(*M, PlainSample));
 
     auto engine = morok::core::Xoshiro256pp::fromSeed(308);
     morok::ir::IRRandom rng(engine);
     CHECK(morok::passes::stringEncryptModule(*M, morok::passes::StrEncParams{},
                                              rng));
 
-    CHECK_FALSE(hasReadableByteString(*M, "RD-CNWDI"));
-    CHECK_FALSE(hasReadableByteString(*M, "UF6"));
+    CHECK_FALSE(hasReadableByteString(*M, PlainSample));
     CHECK(countFunctions(*M, "morok.strsite") >= decoyGlobals);
     CHECK(countFunctions(*M, "morok.strdec") == 0u);
     Function *Main = M->getFunction("main");

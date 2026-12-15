@@ -225,12 +225,12 @@ TEST_CASE("coherentDecoysFunction emits opaque guard and coherent alt arm") {
     CHECK(morok::passes::coherentDecoysFunction(
         *F, {/*probability=*/100, /*max_blocks=*/4, /*depth=*/3}, rng));
 
-    // The guard predicate is an equality over two volatile loads (always true
-    // at runtime, not statically foldable).
+    // The guard predicate is a polymorphic opaque compare over volatile state
+    // (either polarity, never statically foldable).
     auto *pred = dyn_cast_or_null<ICmpInst>(
         findNamedInstruction(*F, "morok.decoy.pred"));
     REQUIRE(pred);
-    CHECK(pred->getPredicate() == CmpInst::ICMP_EQ);
+    CHECK(pred->isIntPredicate());
 
     auto *loadA =
         dyn_cast_or_null<LoadInst>(findNamedInstruction(*F, "morok.decoy.a"));

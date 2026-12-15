@@ -15,6 +15,7 @@
 #include "morok/passes/ArithmeticTables.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -42,9 +43,11 @@ constexpr std::uint32_t kTableSize = 1u << 16;
 constexpr std::uint32_t kMaxTablesPerInvocation = 16;
 
 struct KeySchedule {
+    ir::MixRecipe32 mix;
     std::uint32_t mul;
     std::uint32_t add;
-    std::uint8_t xork;
+    std::uint16_t mask;
+    bool useAdd;
 };
 
 struct TableMaterial {
@@ -328,10 +331,8 @@ unsigned tableElementBits(const TableOpSpec &op) {
 
 std::uint64_t keyAt(std::uint32_t idx, const KeySchedule &key,
                     unsigned elementBits) {
-    std::uint32_t x = idx * key.mul + key.add;
-    x ^= x >> 8;
-    x ^= x >> 16;
-    return (x ^ key.xork) & bitMask(elementBits);
+    const std::uint32_t x = key.mix.eval(idx * key.mul + key.add);
+    return (static_cast<std::uint64_t>(x) ^ key.mask) & bitMask(elementBits);
 }
 
 Value *emitKey(IRBuilder<> &B, Value *Idx, const KeySchedule &key,
@@ -341,13 +342,11 @@ Value *emitKey(IRBuilder<> &B, Value *Idx, const KeySchedule &key,
                            "morok.tablearith.key.mul");
     X = B.CreateAdd(X, ConstantInt::get(I32, key.add),
                     "morok.tablearith.key.add");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I32, 8)),
-                    "morok.tablearith.key.fold8");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I32, 16)),
-                    "morok.tablearith.key.fold16");
+    X = key.mix.emit(B, X, "morok.tablearith.key.mix");
     Value *K = B.CreateTrunc(X, ElementTy, "morok.tablearith.key.trunc");
-    return B.CreateXor(K, ConstantInt::get(ElementTy, key.xork),
-                       "morok.tablearith.key");
+    return B.CreateXor(
+        K, ConstantInt::get(ElementTy, key.mask & bitMask(ElementTy->getBitWidth())),
+        "morok.tablearith.key");
 }
 
 Function *createEnsureFunction(Module &M, GlobalVariable *Table,
@@ -414,9 +413,9 @@ Function *createEnsureFunction(Module &M, GlobalVariable *Table,
         LB.CreateInBoundsGEP(TableTy, Table, {ConstantInt::get(I32, 0), Idx},
                              "morok.tablearith.cell");
     Value *Enc = LB.CreateLoad(ElementTy, Ptr, "morok.tablearith.enc");
-    Value *Dec =
-        LB.CreateXor(Enc, emitKey(LB, Idx, key, ElementTy),
-                     "morok.tablearith.dec");
+    Value *K = emitKey(LB, Idx, key, ElementTy);
+    Value *Dec = key.useAdd ? LB.CreateSub(Enc, K, "morok.tablearith.dec")
+                            : LB.CreateXor(Enc, K, "morok.tablearith.dec");
     LB.CreateStore(Dec, Ptr);
     Value *Next =
         LB.CreateAdd(Idx, ConstantInt::get(I32, 1), "morok.tablearith.next");
@@ -460,24 +459,29 @@ TableMaterial createTable(Module &M, const TableOpSpec &op,
     auto *ElementTy = IntegerType::get(Ctx, ElementBits);
     auto *I32 = Type::getInt32Ty(Ctx);
     auto *TableTy = ArrayType::get(ElementTy, kTableSize);
-    const KeySchedule key{static_cast<std::uint32_t>(rng.next()) | 1u,
+    const KeySchedule key{ir::MixRecipe32::generate(rng),
+                          static_cast<std::uint32_t>(rng.next()) | 1u,
                           static_cast<std::uint32_t>(rng.next()),
-                          static_cast<std::uint8_t>(rng.next())};
+                          static_cast<std::uint16_t>(rng.next()),
+                          rng.chance(50)};
+
+    auto encodeElem = [&](std::uint64_t plain, std::uint64_t k) {
+        const std::uint64_t mask = bitMask(ElementBits);
+        return key.useAdd ? ((plain + k) & mask) : ((plain ^ k) & mask);
+    };
 
     Constant *Init = nullptr;
     if (ElementBits == 8) {
         std::array<std::uint8_t, kTableSize> encrypted{};
         for (std::uint32_t idx = 0; idx < kTableSize; ++idx)
             encrypted[idx] = static_cast<std::uint8_t>(
-                (evalAt(op, idx) ^ keyAt(idx, key, ElementBits)) &
-                bitMask(ElementBits));
+                encodeElem(evalAt(op, idx), keyAt(idx, key, ElementBits)));
         Init = ConstantDataArray::get(Ctx, ArrayRef(encrypted));
     } else {
         std::array<std::uint16_t, kTableSize> encrypted{};
         for (std::uint32_t idx = 0; idx < kTableSize; ++idx)
             encrypted[idx] = static_cast<std::uint16_t>(
-                (evalAt(op, idx) ^ keyAt(idx, key, ElementBits)) &
-                bitMask(ElementBits));
+                encodeElem(evalAt(op, idx), keyAt(idx, key, ElementBits)));
         Init = ConstantDataArray::get(Ctx, ArrayRef(encrypted));
     }
     auto *Table = new GlobalVariable(M, TableTy, /*isConstant=*/false,

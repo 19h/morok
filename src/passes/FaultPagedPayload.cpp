@@ -13,6 +13,7 @@
 
 #include "morok/passes/FaultPagedPayload.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
 
 #include "llvm/ADT/SmallVector.h"
@@ -54,7 +55,9 @@ struct PageSchedule {
     std::uint64_t page_mul = 1;
     std::uint64_t index_mul = 1;
     std::uint64_t bias = 0;
+    std::uint32_t index_bias = 0;
     std::uint8_t xork = 0;
+    ir::MixRecipe64 mixer{};
 };
 
 struct Payload {
@@ -64,22 +67,15 @@ struct Payload {
     std::vector<std::uint8_t> original;
 };
 
-std::uint64_t mix64(std::uint64_t X) {
-    X ^= X >> 33;
-    X *= 0xff51afd7ed558ccdULL;
-    X ^= X >> 29;
-    X *= 0xc4ceb9fe1a85ec53ULL;
-    X ^= X >> 32;
-    return X;
-}
-
 PageSchedule makeSchedule(ir::IRRandom &Rng) {
     PageSchedule S;
     S.salt = Rng.next();
     S.page_mul = Rng.next() | 1ULL;
     S.index_mul = Rng.next() | 1ULL;
     S.bias = Rng.next();
+    S.index_bias = static_cast<std::uint32_t>(Rng.next());
     S.xork = static_cast<std::uint8_t>(Rng.next());
+    S.mixer = ir::MixRecipe64::generate(Rng);
     return S;
 }
 
@@ -89,25 +85,11 @@ std::uint8_t keyByte(std::uint32_t Index, std::uint32_t Page,
         PerPageKeys ? (static_cast<std::uint64_t>(Page) + 1ULL) * S.page_mul
                     : S.page_mul;
     std::uint64_t X = S.salt ^ PageTerm;
-    X += (static_cast<std::uint64_t>(Index) + 0x9E3779B9ULL) * S.index_mul;
+    X += (static_cast<std::uint64_t>(Index) + S.index_bias) * S.index_mul;
     X ^= S.bias + (static_cast<std::uint64_t>(Index & 7u) << 56);
-    X = mix64(X);
+    X = S.mixer.eval(X);
     const unsigned Shift = (Index & 7u) * 8u;
     return static_cast<std::uint8_t>(X >> Shift) ^ S.xork;
-}
-
-Value *mix64(Builder &B, Value *X, const Twine &Name) {
-    auto *I64 = B.getInt64Ty();
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 33)),
-                    Name + ".fold33");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                    Name + ".mul0");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                    Name + ".fold29");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xc4ceb9fe1a85ec53ULL),
-                    Name + ".mul1");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 32)),
-                       Name + ".fold32");
 }
 
 Value *emitKeyByte(Builder &B, Value *Index, Value *Page,
@@ -126,7 +108,7 @@ Value *emitKeyByte(Builder &B, Value *Index, Value *Page,
     Value *X = B.CreateXor(ConstantInt::get(I64, S.salt), PageTerm,
                            Name + ".mix");
     Value *IdxTerm = B.CreateMul(
-        B.CreateAdd(Index64, ConstantInt::get(I64, 0x9E3779B9ULL),
+        B.CreateAdd(Index64, ConstantInt::get(I64, S.index_bias),
                     Name + ".index.bias"),
         ConstantInt::get(I64, S.index_mul), Name + ".index.mul");
     X = B.CreateAdd(X, IdxTerm, Name + ".mix");
@@ -141,7 +123,7 @@ Value *emitKeyByte(Builder &B, Value *Index, Value *Page,
                                 Name + ".bias"),
                     Name + ".mix");
     X = B.CreateXor(X, RuntimeDelta, Name + ".seal");
-    X = mix64(B, X, Name + ".kdf");
+    X = S.mixer.emit(B, X, Name + ".kdf");
     Value *K = B.CreateTrunc(B.CreateLShr(X, ShiftBits, Name + ".select"),
                              I8, Name + ".trunc");
     return B.CreateXor(K, ConstantInt::get(I8, S.xork), Name);
@@ -276,11 +258,11 @@ GlobalVariable *createMeta(Module &M, StringRef Suffix, std::uint32_t Size,
                            const PageSchedule &S) {
     auto *I64 = Type::getInt64Ty(M.getContext());
     const std::uint64_t Fingerprint =
-        mix64(S.salt ^ S.page_mul ^ S.index_mul ^ S.bias);
+        S.mixer.eval(S.salt ^ S.page_mul ^ S.index_mul ^ S.bias);
     const std::uint64_t LayoutCookie =
-        mix64((static_cast<std::uint64_t>(Size) << 32) ^
-              (static_cast<std::uint64_t>(PageSize) << 16) ^ PageCount ^
-              S.xork);
+        S.mixer.eval((static_cast<std::uint64_t>(Size) << 32) ^
+                     (static_cast<std::uint64_t>(PageSize) << 16) ^ PageCount ^
+                     S.xork);
     std::array<Constant *, 5> Vals = {
         ConstantInt::get(I64, Size),
         ConstantInt::get(I64, PageSize),
@@ -507,7 +489,7 @@ Function *createAccessor(Module &M, Payload &P,
     FaultStore->setAlignment(Align(8));
     if (Params.bind_to_runtime_seal)
         runtime_seal::foldFlag(B, runtime_seal::kFaultPagedPayloadChannel,
-                               BadIndex, S.salt ^ 0xA0761D6478BD642FULL,
+                               BadIndex, S.salt ^ S.bias,
                                "morok.fpp.fault.seal");
     B.CreateBr(Return);
 

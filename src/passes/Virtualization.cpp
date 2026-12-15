@@ -31,6 +31,7 @@
 
 #include "morok/ir/Annotations.hpp"
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 #include "morok/ir/Reg2Mem.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
 
@@ -77,7 +78,6 @@ using Builder = IRBuilder<NoFolder>;
 
 constexpr std::uint32_t kMinInstrStride = 16;
 constexpr std::uint32_t kMaxInstrStride = 32;
-constexpr std::uint64_t kImmPcSalt = 0x9E3779B97F4A7C15ULL;
 constexpr std::uint32_t kVmTargetTableSlots = 256;
 
 // Bound the size of a function we are willing to demote + lift, so a giant
@@ -179,19 +179,29 @@ struct EncodedProgram {
 
 struct Encoding {
     std::uint32_t stride = kMinInstrStride;
-    std::uint8_t stream_variant = 0;
+    ir::MixRecipe32 stream_mix{};
     std::uint32_t mul = 1;
     std::uint32_t add = 0;
     std::uint8_t xork = 0;
     std::uint8_t operand_key = 0;
     std::uint64_t imm_key = 0;
+    std::uint64_t imm_pc_salt = 0;
     std::uint32_t record_guard_key = 0;
-    // Physical byte locations of the semantic {opcode,dst,lhs,rhs} fields and
-    // of the eight little-endian immediate bytes.  These are independently
-    // permuted per function, so a cross-build decoder cannot assume that byte
-    // zero is the opcode or that the immediate is laid out contiguously.
+    std::uint32_t guard_pc_mul = 1;
+    std::uint32_t guard_op_mul = 1;
+    std::uint32_t guard_byte_add = 0;
+    std::uint32_t guard_byte_step = 1;
+    ir::MixRecipe32 guard_mix{};
+    ir::MixRecipe64 poison_mix{};
+    std::uint64_t poison_salt = 0;
+    std::uint64_t mul_blind = 1;
+    std::array<std::uint64_t, 4> seal_domains{};
+    // Physical byte locations of the semantic {opcode,dst,lhs,rhs} fields,
+    // eight little-endian immediate bytes, and four record-guard bytes, all
+    // permuted across the full [0..stride) instruction record per function.
     std::array<std::uint8_t, 4> fields{{0, 1, 2, 3}};
     std::array<std::uint8_t, 8> imm_fields{{4, 5, 6, 7, 8, 9, 10, 11}};
+    std::array<std::uint8_t, 4> guard_fields{{12, 13, 14, 15}};
 };
 
 struct HandlerSpec {
@@ -1599,32 +1609,7 @@ std::optional<HandlerLayout> makeLayout(ir::IRRandom &Rng, const Program &P) {
 }
 
 std::uint8_t streamKey(std::uint32_t Offset, const Encoding &Enc) {
-    std::uint32_t X = Offset * Enc.mul + Enc.add;
-    switch (Enc.stream_variant) {
-    case 0:
-        X ^= X >> 7;
-        X ^= X >> 15;
-        break;
-    case 1: {
-        const std::uint32_t Rot = (X << 11) | (X >> 21);
-        X ^= Rot;
-        X *= 0x85EBCA6Bu;
-        X ^= X >> 13;
-        break;
-    }
-    case 2:
-        X ^= X >> 16;
-        X *= 0x7FEB352Du;
-        X ^= X >> 15;
-        X *= 0x846CA68Bu;
-        X ^= X >> 16;
-        break;
-    default:
-        X ^= X << 13;
-        X ^= X >> 17;
-        X ^= X << 5;
-        break;
-    }
+    const std::uint32_t X = Enc.stream_mix.eval(Offset * Enc.mul + Enc.add);
     return static_cast<std::uint8_t>(X) ^ Enc.xork;
 }
 
@@ -1634,42 +1619,60 @@ Encoding makeEncoding(ir::IRRandom &Rng) {
     constexpr std::uint32_t kStrideChoices =
         ((kMaxInstrStride - kMinInstrStride) / kStrideQuantum) + 1;
     Enc.stride = kMinInstrStride + kStrideQuantum * Rng.range(kStrideChoices);
-    Enc.stream_variant = static_cast<std::uint8_t>(Rng.range(4));
+    Enc.stream_mix = ir::MixRecipe32::generate(Rng);
     Enc.mul = static_cast<std::uint32_t>(Rng.next()) | 1u;
     Enc.add = static_cast<std::uint32_t>(Rng.next());
     Enc.xork = static_cast<std::uint8_t>(Rng.next());
     Enc.operand_key = static_cast<std::uint8_t>(Rng.next());
     Enc.imm_key = Rng.next();
+    Enc.imm_pc_salt = Rng.next() | 1ULL;
     Enc.record_guard_key = static_cast<std::uint32_t>(Rng.next());
-    for (std::size_t I = Enc.fields.size(); I > 1; --I) {
+    Enc.guard_pc_mul = static_cast<std::uint32_t>(Rng.next()) | 1u;
+    Enc.guard_op_mul = static_cast<std::uint32_t>(Rng.next()) | 1u;
+    Enc.guard_byte_add = static_cast<std::uint32_t>(Rng.next());
+    Enc.guard_byte_step = static_cast<std::uint32_t>(Rng.next()) | 1u;
+    Enc.guard_mix = ir::MixRecipe32::generate(Rng);
+    Enc.poison_mix = ir::MixRecipe64::generate(Rng);
+    Enc.poison_salt = Rng.next() | 1ULL;
+    Enc.mul_blind = Rng.next() | 1ULL;
+    for (std::uint64_t &D : Enc.seal_domains)
+        D = Rng.next() | 1ULL;
+
+    // Permute all 16 active byte roles across the entire [0..stride) record so
+    // opcode, operand, immediate, guard, and padding bytes are interleaved.
+    std::vector<std::uint8_t> Slots(Enc.stride);
+    for (std::uint32_t I = 0; I < Enc.stride; ++I)
+        Slots[I] = static_cast<std::uint8_t>(I);
+    for (std::size_t I = Slots.size(); I > 1; --I) {
         const std::size_t J = Rng.range(static_cast<std::uint32_t>(I));
-        std::swap(Enc.fields[I - 1], Enc.fields[J]);
+        std::swap(Slots[I - 1], Slots[J]);
     }
-    for (std::size_t I = Enc.imm_fields.size(); I > 1; --I) {
-        const std::size_t J = Rng.range(static_cast<std::uint32_t>(I));
-        std::swap(Enc.imm_fields[I - 1], Enc.imm_fields[J]);
-    }
+    for (std::size_t I = 0; I < Enc.fields.size(); ++I)
+        Enc.fields[I] = Slots[I];
+    for (std::size_t I = 0; I < Enc.imm_fields.size(); ++I)
+        Enc.imm_fields[I] = Slots[4 + I];
+    for (std::size_t I = 0; I < Enc.guard_fields.size(); ++I)
+        Enc.guard_fields[I] = Slots[12 + I];
     return Enc;
 }
 
 std::uint32_t recordGuard(ArrayRef<std::uint8_t> Cipher, std::uint8_t DecodedOp,
                           std::uint32_t InstrIndex, const Encoding &Enc) {
-    std::uint32_t H = Enc.record_guard_key ^ (InstrIndex * 0x9E3779B1u) ^
+    std::uint32_t H = Enc.record_guard_key ^ (InstrIndex * Enc.guard_pc_mul) ^
                       Enc.add ^
-                      (static_cast<std::uint32_t>(DecodedOp) * 0xA24BAED5u);
+                      (static_cast<std::uint32_t>(DecodedOp) * Enc.guard_op_mul);
     for (unsigned I = 0; I < 12; ++I) {
-        H ^= static_cast<std::uint32_t>(Cipher[I]) + 0x7F4A7C15u +
-             static_cast<std::uint32_t>(I) * 0x85EBCA6Bu;
-        H = (H << 7) | (H >> 25);
-        H *= 0x27D4EB2Du;
-        H ^= H >> 15;
+        H ^= static_cast<std::uint32_t>(Cipher[I]) + Enc.guard_byte_add +
+             static_cast<std::uint32_t>(I) * Enc.guard_byte_step;
+        H = Enc.guard_mix.eval(H);
     }
     return H;
 }
 
 std::uint64_t encodedImm(std::uint64_t Imm, std::uint32_t Pc,
                          const Encoding &Enc) {
-    return Imm ^ Enc.imm_key ^ (static_cast<std::uint64_t>(Pc) * kImmPcSalt);
+    return Imm ^ Enc.imm_key ^
+           (static_cast<std::uint64_t>(Pc) * Enc.imm_pc_salt);
 }
 
 EncodedProgram encodeBytecode(const Program &P, const HandlerLayout &Layout,
@@ -1687,6 +1690,8 @@ EncodedProgram encodeBytecode(const Program &P, const HandlerLayout &Layout,
                 : Ids[Rng.range(static_cast<std::uint32_t>(Ids.size()))];
         const std::uint32_t Pc = I * Enc.stride;
         std::vector<std::uint8_t> Plain(Enc.stride, 0);
+        for (std::uint32_t B = 0; B < Enc.stride; ++B)
+            Plain[B] = static_cast<std::uint8_t>(Rng.next());
         Plain[Enc.fields[0]] = Handler;
         Plain[Enc.fields[1]] = Instr.dst ^ Enc.operand_key;
         Plain[Enc.fields[2]] = Instr.lhs ^ Enc.operand_key;
@@ -1705,24 +1710,27 @@ EncodedProgram encodeBytecode(const Program &P, const HandlerLayout &Layout,
         for (unsigned B = 0; B < 8; ++B)
             Plain[Enc.imm_fields[B]] =
                 static_cast<std::uint8_t>((Imm >> (B * 8)) & 0xFFu);
-        // Encrypt the semantic record first, then authenticate its twelve inner
-        // ciphertext bytes together with the decoded handler.  Runtime checking
-        // therefore needs only raw volatile loads plus the already-decoded
-        // opcode, rather than twelve extra full keystream/KDF evaluations.
-        for (unsigned B = 0; B < 12; ++B)
-            Encoded.bytecode[Pc + B] = Plain[B] ^ streamKey(Pc + B, Enc);
-        const ArrayRef<std::uint8_t> CipherRecord(Encoded.bytecode.data() + Pc,
-                                                  12);
-        // The old separate opcode-guard table was a reversible shadow copy of
-        // every handler ID; embedding a 32-bit record tag removes that oracle
-        // while retaining wrong-key/tamper diffusion.
+
+        // Encrypt the 12 semantic bytes at their permuted full-stride offsets
+        // and authenticate their ciphertext in canonical order.
+        std::array<std::uint8_t, 12> CipherRecord{};
+        for (unsigned B = 0; B < 4; ++B) {
+            const std::uint8_t Pos = Enc.fields[B];
+            const std::uint8_t C = Plain[Pos] ^ streamKey(Pc + Pos, Enc);
+            Encoded.bytecode[Pc + Pos] = C;
+            CipherRecord[B] = C;
+        }
+        for (unsigned B = 0; B < 8; ++B) {
+            const std::uint8_t Pos = Enc.imm_fields[B];
+            const std::uint8_t C = Plain[Pos] ^ streamKey(Pc + Pos, Enc);
+            Encoded.bytecode[Pc + Pos] = C;
+            CipherRecord[4 + B] = C;
+        }
         const std::uint32_t Guard = recordGuard(CipherRecord, Handler, I, Enc);
         for (unsigned B = 0; B < 4; ++B)
-            Plain[12 + B] =
+            Plain[Enc.guard_fields[B]] =
                 static_cast<std::uint8_t>((Guard >> (B * 8)) & 0xFFu);
-        for (unsigned B = kMinInstrStride; B < Enc.stride; ++B)
-            Plain[B] = static_cast<std::uint8_t>(Rng.next());
-        for (unsigned B = 12; B < Enc.stride; ++B)
+        for (std::uint32_t B = 0; B < Enc.stride; ++B)
             Encoded.bytecode[Pc + B] = Plain[B] ^ streamKey(Pc + B, Enc);
     }
     return Encoded;
@@ -1798,7 +1806,6 @@ Value *emitStreamKey(Builder &B, Value *Offset, const Encoding &Enc) {
         const std::uint64_t Domain =
             (static_cast<std::uint64_t>(Enc.mul) << 32) ^
             (static_cast<std::uint64_t>(Enc.add) << 16) ^
-            (static_cast<std::uint64_t>(Enc.stream_variant) << 8) ^
             static_cast<std::uint64_t>(Enc.xork) ^ DomainTag;
         Value *K64 = runtime_seal::emitKdf64(B, D, Domain, KdfName);
         Value *D32 = B.CreateXor(
@@ -1810,58 +1817,19 @@ Value *emitStreamKey(Builder &B, Value *Offset, const Encoding &Enc) {
     // Fold 0-on-clean seal deltas into the keystream. On a clean run seal==S0,
     // so X is unchanged and bytecode decodes normally; any dirty channel
     // corrupts every decoded opcode, operand, and immediate.
-    foldSealChannel(runtime_seal::kAntiDebugChannel, 0x6D6F726F6B766D31ULL,
+    foldSealChannel(runtime_seal::kAntiDebugChannel, Enc.seal_domains[0],
                     "morok.vm.seal", "morok.vm.seal.kdf", "morok.vm.seal.fold",
                     "morok.vm.key.seal");
-    foldSealChannel(runtime_seal::kExternalProofChannel, 0x3C3276BA47C1A99DULL,
+    foldSealChannel(runtime_seal::kExternalProofChannel, Enc.seal_domains[1],
                     "morok.vm.proof.seal", "morok.vm.proof.seal.kdf",
                     "morok.vm.proof.seal.fold", "morok.vm.key.external_proof");
-    foldSealChannel(runtime_seal::kEnvBindingChannel, 0x87A5C2F19B4E306DULL,
+    foldSealChannel(runtime_seal::kEnvBindingChannel, Enc.seal_domains[2],
                     "morok.vm.env.seal", "morok.vm.env.seal.kdf",
                     "morok.vm.env.seal.fold", "morok.vm.key.env_binding");
-    foldSealChannel(runtime_seal::kTracerChannel, 0xD4E7B93A8F15C26DULL,
+    foldSealChannel(runtime_seal::kTracerChannel, Enc.seal_domains[3],
                     "morok.vm.tracer.seal", "morok.vm.tracer.seal.kdf",
                     "morok.vm.tracer.seal.fold", "morok.vm.key.tracer");
-    switch (Enc.stream_variant) {
-    case 0:
-        X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I32, 7)),
-                        "morok.vm.key.v0.fold7");
-        X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I32, 15)),
-                        "morok.vm.key.v0.fold15");
-        break;
-    case 1: {
-        Value *Rot = B.CreateOr(
-            B.CreateShl(X, ConstantInt::get(I32, 11), "morok.vm.key.v1.shl"),
-            B.CreateLShr(X, ConstantInt::get(I32, 21), "morok.vm.key.v1.shr"),
-            "morok.vm.key.v1.rot");
-        X = B.CreateXor(X, Rot, "morok.vm.key.v1.xor");
-        X = B.CreateMul(X, ConstantInt::get(I32, 0x85EBCA6Bu),
-                        "morok.vm.key.v1.mul");
-        X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I32, 13)),
-                        "morok.vm.key.v1.fold13");
-        break;
-    }
-    case 2:
-        X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I32, 16)),
-                        "morok.vm.key.v2.fold16a");
-        X = B.CreateMul(X, ConstantInt::get(I32, 0x7FEB352Du),
-                        "morok.vm.key.v2.mul0");
-        X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I32, 15)),
-                        "morok.vm.key.v2.fold15");
-        X = B.CreateMul(X, ConstantInt::get(I32, 0x846CA68Bu),
-                        "morok.vm.key.v2.mul1");
-        X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I32, 16)),
-                        "morok.vm.key.v2.fold16b");
-        break;
-    default:
-        X = B.CreateXor(X, B.CreateShl(X, ConstantInt::get(I32, 13)),
-                        "morok.vm.key.v3.fold13");
-        X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I32, 17)),
-                        "morok.vm.key.v3.fold17");
-        X = B.CreateXor(X, B.CreateShl(X, ConstantInt::get(I32, 5)),
-                        "morok.vm.key.v3.fold5");
-        break;
-    }
+    X = Enc.stream_mix.emit(B, X, "morok.vm.key.mix");
     Value *K = B.CreateTrunc(X, I8, "morok.vm.key.trunc");
     return B.CreateXor(K, ConstantInt::get(I8, Enc.xork), "morok.vm.key");
 }
@@ -1919,7 +1887,7 @@ Value *emitDecodeImm(Builder &B, GlobalVariable *Bytecode, Value *Pc,
     Acc = B.CreateXor(Acc, ConstantInt::get(I64, Enc.imm_key),
                       "morok.vm.imm.key");
     Value *PcWide = B.CreateZExt(Pc, I64, "morok.vm.imm.pc");
-    Value *Salt = B.CreateMul(PcWide, ConstantInt::get(I64, kImmPcSalt),
+    Value *Salt = B.CreateMul(PcWide, ConstantInt::get(I64, Enc.imm_pc_salt),
                               "morok.vm.imm.salt");
     return B.CreateXor(Acc, Salt, "morok.vm.imm.dec");
 }
@@ -1929,37 +1897,30 @@ Value *emitComputedRecordGuard(Builder &B, GlobalVariable *Bytecode, Value *Pc,
     auto *I32 = B.getInt32Ty();
     Value *InstrIndex = B.CreateUDiv(Pc, ConstantInt::get(I32, Enc.stride),
                                      "morok.vm.guard.instr");
-    Value *H =
-        B.CreateXor(ConstantInt::get(I32, Enc.record_guard_key),
-                    B.CreateMul(InstrIndex, ConstantInt::get(I32, 0x9E3779B1u),
-                                "morok.vm.guard.pc.mul"),
-                    "morok.vm.guard.pc");
+    Value *H = B.CreateXor(
+        ConstantInt::get(I32, Enc.record_guard_key),
+        B.CreateMul(InstrIndex, ConstantInt::get(I32, Enc.guard_pc_mul),
+                    "morok.vm.guard.pc.mul"),
+        "morok.vm.guard.pc");
     H = B.CreateXor(H, ConstantInt::get(I32, Enc.add), "morok.vm.guard.seed");
     H = B.CreateXor(
         H,
         B.CreateMul(B.CreateZExt(DecodedOp, I32, "morok.vm.guard.op"),
-                    ConstantInt::get(I32, 0xA24BAED5u),
+                    ConstantInt::get(I32, Enc.guard_op_mul),
                     "morok.vm.guard.op.mul"),
         "morok.vm.guard.op.mix");
     for (unsigned I = 0; I < 12; ++I) {
+        const std::uint32_t Pos =
+            I < 4 ? Enc.fields[I] : Enc.imm_fields[I - 4];
         Value *Byte =
-            emitLoadByte(B, Bytecode, Pc, I, "morok.vm.guard.cipher.byte");
-        Value *Term =
-            B.CreateAdd(B.CreateZExt(Byte, I32, "morok.vm.guard.byte"),
-                        ConstantInt::get(I32, 0x7F4A7C15u + I * 0x85EBCA6Bu),
-                        "morok.vm.guard.term");
+            emitLoadByte(B, Bytecode, Pc, Pos, "morok.vm.guard.cipher.byte");
+        Value *Term = B.CreateAdd(
+            B.CreateZExt(Byte, I32, "morok.vm.guard.byte"),
+            ConstantInt::get(I32,
+                             Enc.guard_byte_add + I * Enc.guard_byte_step),
+            "morok.vm.guard.term");
         H = B.CreateXor(H, Term, "morok.vm.guard.mix");
-        H = B.CreateOr(
-            B.CreateShl(H, ConstantInt::get(I32, 7), "morok.vm.guard.rol.shl"),
-            B.CreateLShr(H, ConstantInt::get(I32, 25),
-                         "morok.vm.guard.rol.shr"),
-            "morok.vm.guard.rol");
-        H = B.CreateMul(H, ConstantInt::get(I32, 0x27D4EB2Du),
-                        "morok.vm.guard.mul");
-        H = B.CreateXor(H,
-                        B.CreateLShr(H, ConstantInt::get(I32, 15),
-                                     "morok.vm.guard.fold.shr"),
-                        "morok.vm.guard.fold");
+        H = Enc.guard_mix.emit(B, H, "morok.vm.guard.step");
     }
     return H;
 }
@@ -1969,7 +1930,8 @@ Value *emitStoredRecordGuard(Builder &B, GlobalVariable *Bytecode, Value *Pc,
     auto *I32 = B.getInt32Ty();
     Value *Acc = ConstantInt::get(I32, 0);
     for (unsigned I = 0; I < 4; ++I) {
-        Value *Byte = emitDecodeByte(B, Bytecode, Pc, 12 + I, Enc);
+        Value *Byte =
+            emitDecodeByte(B, Bytecode, Pc, Enc.guard_fields[I], Enc);
         Value *Wide = B.CreateZExt(Byte, I32, "morok.vm.guard.tag.byte");
         if (I != 0)
             Wide = B.CreateShl(Wide, ConstantInt::get(I32, I * 8),
@@ -1993,28 +1955,24 @@ void storePoison(Builder &B, AllocaInst *PoisonSlot, Value *Value) {
 }
 
 Value *mixPoison(Builder &B, Value *Cur, Value *Data, std::uint64_t Salt,
-                 const Twine &Name) {
+                 const Encoding &Enc, const Twine &Name) {
     auto *I64 = B.getInt64Ty();
     Value *Wide =
         Data->getType()->isIntegerTy(64)
             ? Data
             : B.CreateZExtOrTrunc(Data, I64, Twine(Name).concat(".wide"));
     Value *X = B.CreateXor(Cur, Wide, Twine(Name).concat(".data"));
-    X = B.CreateXor(X, ConstantInt::get(I64, Salt),
+    X = B.CreateXor(X, ConstantInt::get(I64, Salt ^ Enc.poison_salt),
                     Twine(Name).concat(".salt"));
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xD6E8FEB86659FD93ULL),
-                    Twine(Name).concat(".mul"));
-    Value *Rot = B.CreateOr(
-        B.CreateShl(X, ConstantInt::get(I64, 17), Twine(Name).concat(".shl")),
-        B.CreateLShr(X, ConstantInt::get(I64, 47), Twine(Name).concat(".shr")),
-        Twine(Name).concat(".rot"));
-    return B.CreateXor(X, Rot, Name);
+    return Enc.poison_mix.emit(B, X, Name);
 }
 
 void recordPoisonFlag(Builder &B, AllocaInst *PoisonSlot, Value *Flag,
-                      Value *Data, std::uint64_t Salt, const Twine &Name) {
+                      Value *Data, std::uint64_t Salt, const Encoding &Enc,
+                      const Twine &Name) {
     Value *Cur = loadPoison(B, PoisonSlot, Twine(Name).concat(".old"));
-    Value *Mixed = mixPoison(B, Cur, Data, Salt, Twine(Name).concat(".mix"));
+    Value *Mixed =
+        mixPoison(B, Cur, Data, Salt, Enc, Twine(Name).concat(".mix"));
     Value *Next = B.CreateSelect(Flag, Mixed, Cur, Twine(Name).concat(".next"));
     storePoison(B, PoisonSlot, Next);
 }
@@ -2035,20 +1993,22 @@ Value *applyPoison(Builder &B, AllocaInst *PoisonSlot, Value *Input,
 }
 
 Value *safeIndex(Builder &B, AllocaInst *PoisonSlot, Value *Idx,
-                 std::uint32_t Limit, std::uint64_t Salt, const Twine &Name) {
+                 std::uint32_t Limit, std::uint64_t Salt, const Encoding &Enc,
+                 const Twine &Name) {
     auto *I32 = B.getInt32Ty();
     Value *LimitV = ConstantInt::get(I32, Limit);
     Value *Bad = B.CreateICmpUGE(Idx, LimitV, Twine(Name).concat(".bad"));
     Value *Wrapped = B.CreateURem(Idx, LimitV, Twine(Name).concat(".wrap"));
-    recordPoisonFlag(B, PoisonSlot, Bad, Idx, Salt,
+    recordPoisonFlag(B, PoisonSlot, Bad, Idx, Salt, Enc,
                      Twine(Name).concat(".poison"));
     return B.CreateSelect(Bad, Wrapped, Idx, Name);
 }
 
 Value *safePc(Builder &B, AllocaInst *PoisonSlot, Value *Pc,
-              std::uint32_t InstrCount, std::uint32_t InstrStride,
+              std::uint32_t InstrCount, const Encoding &Enc,
               const Twine &Name) {
     auto *I32 = B.getInt32Ty();
+    const std::uint32_t InstrStride = Enc.stride;
     const std::uint32_t ByteSize = InstrCount * InstrStride;
     Value *Stride = ConstantInt::get(I32, InstrStride);
     Value *ByteSizeV = ConstantInt::get(I32, ByteSize);
@@ -2063,7 +2023,7 @@ Value *safePc(Builder &B, AllocaInst *PoisonSlot, Value *Pc,
                                        Twine(Name).concat(".wrap"));
     Value *WrappedPc =
         B.CreateMul(WrappedInstr, Stride, Twine(Name).concat(".pc"));
-    recordPoisonFlag(B, PoisonSlot, Bad, Pc, 0xAEF17502108EF2D9ULL,
+    recordPoisonFlag(B, PoisonSlot, Bad, Pc, 0xAEF17502108EF2D9ULL, Enc,
                      Twine(Name).concat(".poison"));
     return B.CreateSelect(Bad, WrappedPc, Pc, Name);
 }
@@ -2094,8 +2054,9 @@ Value *bitwiseNot(Builder &B, Value *V, const Twine &Name) {
 // Pure 64-bit arithmetic.  All width normalization is already in the bytecode,
 // so handlers never mask or sign-extend implicitly.  Shift counts are masked to
 // <64 (a valid refinement of an out-of-range/poison shift).
-Value *emitBinary(Builder &B, VmOp Op, std::uint8_t Variant, Value *L, Value *R,
-                  Value *Pc, AllocaInst *PoisonSlot) {
+Value *emitBinary(Builder &B, Module &M, VmOp Op, std::uint8_t Variant,
+                  Value *L, Value *R, Value *Pc, AllocaInst *PoisonSlot,
+                  const Encoding &Enc, ir::IRRandom &Rng) {
     auto *I64 = B.getInt64Ty();
     Value *Shift = B.CreateAnd(R, ConstantInt::get(I64, 63), "morok.vm.sh.amt");
     Value *RNonZero = B.CreateSelect(
@@ -2165,8 +2126,16 @@ Value *emitBinary(Builder &B, VmOp Op, std::uint8_t Variant, Value *L, Value *R,
         }
         break;
     case VmOp::Mul:
-        Out = B.CreateMul(L, R,
-                          Variant == 0 ? "morok.vm.mul" : "morok.vm.mul.alt");
+        if (Variant == 0) {
+            Out = B.CreateMul(L, R, "morok.vm.mul");
+        } else {
+            // ((L + k) * R) - (k * R) == L * R
+            Value *K = ConstantInt::get(I64, Enc.mul_blind);
+            Out = B.CreateSub(
+                B.CreateMul(B.CreateAdd(L, K, "morok.vm.mul.lk"), R,
+                            "morok.vm.mul.lkr"),
+                B.CreateMul(K, R, "morok.vm.mul.kr"), "morok.vm.mul.alt");
+        }
         break;
     case VmOp::Shl:
         Out = B.CreateShl(L, Shift,
@@ -2184,13 +2153,13 @@ Value *emitBinary(Builder &B, VmOp Op, std::uint8_t Variant, Value *L, Value *R,
         recordPoisonFlag(
             B, PoisonSlot,
             B.CreateICmpEQ(R, ConstantInt::get(I64, 0), "morok.vm.udiv.bad"),
-            Pc, 0x9D290A9474F83A43ULL, "morok.vm.udiv.poison");
+            Pc, 0x9D290A9474F83A43ULL, Enc, "morok.vm.udiv.poison");
         Out = B.CreateUDiv(
             L, RNonZero, Variant == 0 ? "morok.vm.udiv" : "morok.vm.udiv.alt");
         break;
     case VmOp::SDiv:
         recordPoisonFlag(B, PoisonSlot, SignedBad, Pc, 0xBE78E99AC8103477ULL,
-                         "morok.vm.sdiv.poison");
+                         Enc, "morok.vm.sdiv.poison");
         Out =
             B.CreateSDiv(L, RSignedSafe,
                          Variant == 0 ? "morok.vm.sdiv" : "morok.vm.sdiv.alt");
@@ -2199,13 +2168,13 @@ Value *emitBinary(Builder &B, VmOp Op, std::uint8_t Variant, Value *L, Value *R,
         recordPoisonFlag(
             B, PoisonSlot,
             B.CreateICmpEQ(R, ConstantInt::get(I64, 0), "morok.vm.urem.bad"),
-            Pc, 0x91EC3DF1D8F1C5BBULL, "morok.vm.urem.poison");
+            Pc, 0x91EC3DF1D8F1C5BBULL, Enc, "morok.vm.urem.poison");
         Out = B.CreateURem(
             L, RNonZero, Variant == 0 ? "morok.vm.urem" : "morok.vm.urem.alt");
         break;
     case VmOp::SRem:
         recordPoisonFlag(B, PoisonSlot, SignedBad, Pc, 0xE05D1B9604146815ULL,
-                         "morok.vm.srem.poison");
+                         Enc, "morok.vm.srem.poison");
         Out =
             B.CreateSRem(L, RSignedSafe,
                          Variant == 0 ? "morok.vm.srem" : "morok.vm.srem.alt");
@@ -2255,11 +2224,13 @@ Value *emitBinary(Builder &B, VmOp Op, std::uint8_t Variant, Value *L, Value *R,
         break;
     }
     if (Variant != 0 &&
-        (Op == VmOp::Mul || Op == VmOp::UDiv || Op == VmOp::SDiv ||
-         Op == VmOp::URem || Op == VmOp::SRem)) {
-        Value *PcWide = B.CreateZExt(Pc, I64, "morok.vm.poly.pc");
-        Value *Zero = B.CreateXor(PcWide, PcWide, "morok.vm.poly.zero");
-        Out = B.CreateXor(Out, Zero, "morok.vm.poly.keep");
+        (Op == VmOp::UDiv || Op == VmOp::SDiv || Op == VmOp::URem ||
+         Op == VmOp::SRem || Op == VmOp::Shl || Op == VmOp::LShr ||
+         Op == VmOp::AShr)) {
+        Value *Zero = ir::emitOpaqueZero(B, M, Rng, I64, Pc,
+                                         "morok.vm.poly.oz");
+        Out = Rng.chance(50) ? B.CreateXor(Out, Zero, "morok.vm.poly.keep")
+                             : B.CreateAdd(Out, Zero, "morok.vm.poly.keep");
     }
     return Out;
 }
@@ -2342,7 +2313,8 @@ void emitMemStore(Builder &B, Value *Addr, Value *Val, unsigned Bytes) {
 }
 
 Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
-                      const HandlerLayout &Layout, const Encoding &Enc) {
+                      const HandlerLayout &Layout, const Encoding &Enc,
+                      ir::IRRandom &Rng) {
     Function *Src = P.source;
     SmallVector<Type *, 8> Params;
     Params.reserve(Src->arg_size());
@@ -2426,7 +2398,7 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
     Builder DB(Dispatch);
     Value *Pc =
         safePc(DB, PoisonSlot, DB.CreateLoad(I32, PcSlot, "morok.vm.pc"),
-               static_cast<std::uint32_t>(P.code.size()), Enc.stride,
+               static_cast<std::uint32_t>(P.code.size()), Enc,
                "morok.vm.pc.safe");
     Value *DecodedOp = emitDecodeByte(DB, Bytecode, Pc, Enc.fields[0], Enc);
     Value *ComputedGuard =
@@ -2437,7 +2409,7 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
     Value *OpBad = DB.CreateICmpNE(GuardDelta, ConstantInt::get(I32, 0),
                                    "morok.vm.record.bad");
     recordPoisonFlag(DB, PoisonSlot, OpBad, GuardDelta, 0x91B7584D6A5F23C1ULL,
-                     "morok.vm.record.guard");
+                     Enc, "morok.vm.record.guard");
     Value *Op = DB.CreateSelect(
         OpBad, ConstantInt::get(I32, Layout.poison_slot),
         DB.CreateZExt(DecodedOp, I32, "morok.vm.op.decoded"), "morok.vm.op");
@@ -2454,7 +2426,7 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
 
     auto emitPoisonReturn = [&](Builder &B, Value *Data) {
         recordPoisonFlag(B, PoisonSlot, ConstantInt::getTrue(Ctx), Data,
-                         0xC7A45A6E03D27A41ULL, "morok.vm.poison.op");
+                         0xC7A45A6E03D27A41ULL, Enc, "morok.vm.poison.op");
         Value *Ret = loadPoison(B, PoisonSlot, "morok.vm.ret.poison");
         if (P.ret_kind == RetKind::Void) {
             // Zero-on-clean enforcement (#100): a tampered void function trips
@@ -2484,7 +2456,7 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
                          std::uint64_t Salt, const Twine &Name) {
         return safeIndex(B, PoisonSlot,
                          emitDecodeReg(B, Bytecode, Pc, Field, Enc),
-                         P.reg_count, Salt, Name);
+                         P.reg_count, Salt, Enc, Name);
     };
     auto safeAddress = [&](Builder &B, Value *Addr, const Twine &Name) {
         Value *Poison = loadPoison(B, PoisonSlot, Twine(Name).concat(".state"));
@@ -2500,7 +2472,7 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
             emitDecodeByte(PB, Bytecode,
                            safePc(PB, PoisonSlot, BadPc,
                                   static_cast<std::uint32_t>(P.code.size()),
-                                  Enc.stride, "morok.vm.poison.pc.safe"),
+                                  Enc, "morok.vm.poison.pc.safe"),
                            Enc.fields[0], Enc),
             I64, "morok.vm.poison.opcode");
         emitPoisonReturn(PB, BadOp);
@@ -2511,7 +2483,7 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
         Builder B(Handlers[I]);
         Value *CurPc =
             safePc(B, PoisonSlot, B.CreateLoad(I32, PcSlot, "morok.vm.pc.h"),
-                   static_cast<std::uint32_t>(P.code.size()), Enc.stride,
+                   static_cast<std::uint32_t>(P.code.size()), Enc,
                    "morok.vm.pc.h.safe");
 
         switch (Spec.op) {
@@ -2562,9 +2534,9 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
             Value *FalseIdx =
                 B.CreateTrunc(emitDecodeImm(B, Bytecode, CurPc, Enc), I32,
                               "morok.vm.select.false.idx");
-            FalseIdx =
-                safeIndex(B, PoisonSlot, FalseIdx, P.reg_count,
-                          0x34E8C1CC19A8FBA9ULL, "morok.vm.select.false.safe");
+            FalseIdx = safeIndex(B, PoisonSlot, FalseIdx, P.reg_count,
+                                 0x34E8C1CC19A8FBA9ULL, Enc,
+                                 "morok.vm.select.false.safe");
             Value *Cond = loadReg(B, Regs, RegsTy, CondIdx);
             Value *TrueVal = loadReg(B, Regs, RegsTy, TrueIdx);
             Value *FalseVal = loadReg(B, Regs, RegsTy, FalseIdx);
@@ -2581,11 +2553,11 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
                 B.CreateTrunc(emitDecodeImm(B, Bytecode, CurPc, Enc), I32,
                               "morok.vm.jmp.target");
             JmpTarget = safePc(B, PoisonSlot, JmpTarget,
-                               static_cast<std::uint32_t>(P.code.size()),
-                               Enc.stride, "morok.vm.jmp.safe");
+                               static_cast<std::uint32_t>(P.code.size()), Enc,
+                               "morok.vm.jmp.safe");
             if (Spec.variant != 0) {
-                Value *Zero =
-                    B.CreateXor(JmpTarget, JmpTarget, "morok.vm.jmp.zero");
+                Value *Zero = ir::emitOpaqueZero(B, M, Rng, I32, JmpTarget,
+                                                 "morok.vm.jmp.oz");
                 JmpTarget = B.CreateAdd(JmpTarget, Zero, "morok.vm.jmp.keep");
             }
             setPc(B, PcSlot, JmpTarget, Dispatch);
@@ -2600,16 +2572,17 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
                 B.CreateTrunc(B.CreateLShr(Packed, ConstantInt::get(I64, 32)),
                               I32, "morok.vm.br.nottaken");
             Taken = safePc(B, PoisonSlot, Taken,
-                           static_cast<std::uint32_t>(P.code.size()),
-                           Enc.stride, "morok.vm.br.taken.safe");
+                           static_cast<std::uint32_t>(P.code.size()), Enc,
+                           "morok.vm.br.taken.safe");
             NotTaken = safePc(B, PoisonSlot, NotTaken,
-                              static_cast<std::uint32_t>(P.code.size()),
-                              Enc.stride, "morok.vm.br.nottaken.safe");
+                              static_cast<std::uint32_t>(P.code.size()), Enc,
+                              "morok.vm.br.nottaken.safe");
             Value *Cond = loadReg(B, Regs, RegsTy, CondIdx);
             Value *Take = B.CreateICmpNE(Cond, ConstantInt::get(I64, 0),
                                          "morok.vm.br.cond");
             if (Spec.variant != 0) {
-                Value *Zero = B.CreateXor(Taken, Taken, "morok.vm.br.zero");
+                Value *Zero = ir::emitOpaqueZero(B, M, Rng, I32, Taken,
+                                                 "morok.vm.br.oz");
                 Taken = B.CreateAdd(Taken, Zero, "morok.vm.br.keep");
             }
             Value *Next =
@@ -2695,7 +2668,7 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
                 Idx = safeIndex(
                     B, PoisonSlot, Idx,
                     static_cast<std::uint32_t>(P.pointer_constants.size()),
-                    0xC9382AA877E5B7B3ULL, "morok.vm.ptr.safe");
+                    0xC9382AA877E5B7B3ULL, Enc, "morok.vm.ptr.safe");
                 Value *PtrSlot = B.CreateInBoundsGEP(
                     PtrTableTy, PointerTable, {ConstantInt::get(I32, 0), Idx},
                     "morok.vm.ptr.slot");
@@ -2763,7 +2736,8 @@ Function *buildHelper(Module &M, const Program &P, GlobalVariable *Bytecode,
         Value *R = loadReg(B, Regs, RegsTy, RIdx);
         Value *Out = applyPoison(
             B, PoisonSlot,
-            emitBinary(B, Spec.op, Spec.variant, L, R, CurPc, PoisonSlot),
+            emitBinary(B, M, Spec.op, Spec.variant, L, R, CurPc, PoisonSlot, Enc,
+                       Rng),
             "morok.vm.bin.poison");
         storeReg(B, Regs, RegsTy, Dst, Out);
         advancePc(B, PcSlot, Dispatch, Enc.stride);
@@ -2814,7 +2788,7 @@ bool materializeProgram(Module &M, Program &P, ir::IRRandom &Rng) {
     EncodedProgram Encoded = encodeBytecode(P, *Layout, Enc, Rng);
     GlobalVariable *Bytecode =
         createBytecode(M, Encoded.bytecode, P.source->getName());
-    Function *Helper = buildHelper(M, P, Bytecode, *Layout, Enc);
+    Function *Helper = buildHelper(M, P, Bytecode, *Layout, Enc, Rng);
     rewriteAsWrapper(*P.source, Helper);
     invalidateCallerEffects(*P.source);
     return true;

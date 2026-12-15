@@ -227,13 +227,12 @@ TEST_CASE("mirageModule with force_route Fake pins the counterfeit index") {
     Function *Sel = M->getFunction("morok.mirage.sel.check");
     REQUIRE(Sel != nullptr);
 
-    // The Fake route pins the index to CloneCount + (pick % FakeCount): a plain
-    // add named `mirage.idx` whose base operand is the clone count constant.
+    // The Fake route pins selection through the interleaved fake-slot map
+    // `check.__mirage.fslots` (no seal-gated dirty-state select).
+    REQUIRE(M->getNamedGlobal("check.__mirage.fslots") != nullptr);
     Instruction *Idx = findNamedInstruction(*Sel, "mirage.idx");
     REQUIRE(Idx != nullptr);
-    CHECK(isa<BinaryOperator>(Idx));
-    CHECK(Idx->getOpcode() == Instruction::Add);
-    CHECK(instructionHasConstantOperand(Idx, 2)); // CloneCount == 2
+    CHECK(findNamedInstruction(*Sel, "mirage.idx.dec") != nullptr);
 
     // No seal-gated dirty-state select on the pinned counterfeit path.
     CHECK(findNamedInstruction(*Sel, "mirage.dirty") == nullptr);

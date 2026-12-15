@@ -13,6 +13,9 @@
 
 #include "morok/passes/VTableIntegrity.hpp"
 
+#include "morok/core/Xoshiro256.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/ADT/APInt.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -45,9 +48,32 @@ namespace {
 constexpr std::uint64_t kMaxAddressPoints = 256;
 constexpr std::uint64_t kMaxGuardEntries = 1024;
 constexpr std::uint64_t kTrackedVPtrSlots = 1024;
-constexpr std::uint64_t kHashMul1 = 0xFF51AFD7ED558CCDULL;
-constexpr std::uint64_t kHashMul2 = 0xC4CEB9FE1A85EC53ULL;
-constexpr std::uint64_t kSlotMix = 0x9E3779B97F4A7C15ULL;
+
+struct VtiSchedule {
+    ir::MixRecipe64 verify_mix{};
+    ir::MixRecipe64 track_mix{};
+    std::uint64_t slot_mix = 1;
+    std::uint64_t cookie_seed = 1;
+    std::uint64_t cookie_mul = 1;
+    std::uint64_t cookie_null_tag = 1;
+    std::uint64_t cookie_final_xor = 0;
+    std::uint64_t slot_xor_key = 0;
+    unsigned target_rot = 17;
+};
+
+VtiSchedule makeVtiSchedule(ir::IRRandom &rng) {
+    VtiSchedule S;
+    S.verify_mix = ir::MixRecipe64::generate(rng);
+    S.track_mix = ir::MixRecipe64::generate(rng);
+    S.slot_mix = rng.next() | 1ULL;
+    S.cookie_seed = rng.next() | 1ULL;
+    S.cookie_mul = rng.next() | 1ULL;
+    S.cookie_null_tag = rng.next() | 1ULL;
+    S.cookie_final_xor = rng.next();
+    S.slot_xor_key = rng.next();
+    S.target_rot = 5u + rng.range(55u);
+    return S;
+}
 
 struct VTableInfo {
     GlobalVariable *global = nullptr;
@@ -385,23 +411,19 @@ bool targetMatchesCall(Constant *Target, CallBase &CB) {
 }
 
 Value *mixHash(IRBuilder<> &B, Value *VPtr, Value *Slot, Value *Target,
-               Value *Cookie) {
+               Value *Cookie, const VtiSchedule &Sched) {
     auto *I64 = B.getInt64Ty();
     Value *VP = B.CreatePtrToInt(VPtr, I64, "morok.vti.vptr.i");
     Value *TP = B.CreatePtrToInt(Target, I64, "morok.vti.target.i");
-    Value *Rot = B.CreateOr(B.CreateShl(TP, ConstantInt::get(I64, 17)),
-                            B.CreateLShr(TP, ConstantInt::get(I64, 47)),
-                            "morok.vti.target.rot");
+    Value *Rot =
+        B.CreateOr(B.CreateShl(TP, ConstantInt::get(I64, Sched.target_rot)),
+                   B.CreateLShr(TP, ConstantInt::get(I64, 64u - Sched.target_rot)),
+                   "morok.vti.target.rot");
     Value *X = B.CreateXor(VP, Rot, "morok.vti.h0");
-    X = B.CreateXor(X, B.CreateMul(Slot, ConstantInt::get(I64, kSlotMix)),
+    X = B.CreateXor(X, B.CreateMul(Slot, ConstantInt::get(I64, Sched.slot_mix)),
                     "morok.vti.h1");
     X = B.CreateXor(X, Cookie, "morok.vti.h2");
-    X = B.CreateMul(B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 33))),
-                    ConstantInt::get(I64, kHashMul1), "morok.vti.h3");
-    X = B.CreateMul(B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 33))),
-                    ConstantInt::get(I64, kHashMul2), "morok.vti.h4");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 33)),
-                       "morok.vti.hash");
+    return Sched.verify_mix.emit(B, X, "morok.vti.hash");
 }
 
 GlobalVariable *constantArray(Module &M, ArrayType *Ty,
@@ -434,22 +456,17 @@ GlobalVariable *trackedSlotTable(Module &M) {
     return GV;
 }
 
-Value *trackedSlotIndex(IRBuilder<> &B, Value *SlotPtr, StringRef Prefix) {
+Value *trackedSlotIndex(IRBuilder<> &B, Value *SlotPtr,
+                        const VtiSchedule &Sched, StringRef Prefix) {
     auto *I64 = B.getInt64Ty();
     Value *X = B.CreatePtrToInt(SlotPtr, I64, Prefix + ".ptr");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 33)),
-                    Prefix + ".h0");
-    X = B.CreateMul(X, ConstantInt::get(I64, kHashMul1), Prefix + ".h1");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                    Prefix + ".h2");
-    X = B.CreateMul(X, ConstantInt::get(I64, kHashMul2), Prefix + ".h3");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 32)),
-                    Prefix + ".h4");
+    X = Sched.track_mix.emit(B, X, Prefix + ".mix");
     return B.CreateAnd(X, ConstantInt::get(I64, kTrackedVPtrSlots - 1),
                        Prefix + ".idx");
 }
 
-Function *createSlotRemember(Module &M, GlobalVariable *SlotTable) {
+Function *createSlotRemember(Module &M, GlobalVariable *SlotTable,
+                             const VtiSchedule &Sched) {
     if (Function *Existing = M.getFunction("morok.vti.remember"))
         return Existing;
 
@@ -478,7 +495,7 @@ Function *createSlotRemember(Module &M, GlobalVariable *SlotTable) {
 
     IRBuilder<> B(EntryBB);
     auto *TableTy = cast<ArrayType>(SlotTable->getValueType());
-    Value *Index = trackedSlotIndex(B, SlotPtr, "morok.vti.track");
+    Value *Index = trackedSlotIndex(B, SlotPtr, Sched, "morok.vti.track");
     Value *Slot = B.CreateInBoundsGEP(
         TableTy, SlotTable, {ConstantInt::get(B.getInt64Ty(), 0), Index},
         "morok.vti.track.slot");
@@ -527,7 +544,8 @@ bool instrumentVPtrStores(const VPtrStoreUpdates &Stores, Function *Remember) {
 }
 
 Function *createVerifier(Module &M, ArrayRef<GuardEntry> Entries,
-                         GlobalVariable *TrackedSlots) {
+                         GlobalVariable *TrackedSlots,
+                         const VtiSchedule &Sched) {
     LLVMContext &Ctx = M.getContext();
     auto *VoidTy = Type::getVoidTy(Ctx);
     auto *PtrTy = PointerType::getUnqual(Ctx);
@@ -545,7 +563,8 @@ Function *createVerifier(Module &M, ArrayRef<GuardEntry> Entries,
     Cookies.reserve(Entries.size());
     for (const GuardEntry &Entry : Entries) {
         VPtrs.push_back(Entry.address_point);
-        Slots.push_back(ConstantInt::get(I64, Entry.slot_offset));
+        Slots.push_back(
+            ConstantInt::get(I64, Entry.slot_offset ^ Sched.slot_xor_key));
         Targets.push_back(Entry.expected_target);
         Cookies.push_back(ConstantInt::get(I64, Entry.cookie));
     }
@@ -600,8 +619,11 @@ Function *createVerifier(Module &M, ArrayRef<GuardEntry> Entries,
                                           "morok.vti.slot.slot");
     LoadInst *ExpectedVPtr =
         B.CreateLoad(PtrTy, VPtrSlot, "morok.vti.expected.vptr");
-    LoadInst *ExpectedSlot =
-        B.CreateLoad(I64, SlotSlot, "morok.vti.expected.slot");
+    LoadInst *ExpectedSlotEnc =
+        B.CreateLoad(I64, SlotSlot, "morok.vti.expected.slot.enc");
+    Value *ExpectedSlot =
+        B.CreateXor(ExpectedSlotEnc, ConstantInt::get(I64, Sched.slot_xor_key),
+                    "morok.vti.expected.slot");
     Value *VPtrOk = B.CreateICmpEQ(LiveVPtr, ExpectedVPtr, "morok.vti.vptr.ok");
     Value *SlotOk = B.CreateICmpEQ(LiveSlot, ExpectedSlot, "morok.vti.slot.ok");
     B.CreateCondBr(B.CreateAnd(VPtrOk, SlotOk), CheckBB, NextBB);
@@ -616,9 +638,10 @@ Function *createVerifier(Module &M, ArrayRef<GuardEntry> Entries,
     LoadInst *ExpectedTarget =
         B.CreateLoad(PtrTy, TargetSlot, "morok.vti.expected.target");
     LoadInst *Cookie = B.CreateLoad(I64, CookieSlot, "morok.vti.cookie");
-    Value *LiveHash = mixHash(B, LiveVPtr, LiveSlot, LiveTarget, Cookie);
+    Value *LiveHash =
+        mixHash(B, LiveVPtr, LiveSlot, LiveTarget, Cookie, Sched);
     Value *ExpectedHash =
-        mixHash(B, ExpectedVPtr, ExpectedSlot, ExpectedTarget, Cookie);
+        mixHash(B, ExpectedVPtr, ExpectedSlot, ExpectedTarget, Cookie, Sched);
     B.CreateCondBr(B.CreateICmpEQ(LiveHash, ExpectedHash, "morok.vti.hash.ok"),
                    PassBB, FailBB);
 
@@ -631,7 +654,7 @@ Function *createVerifier(Module &M, ArrayRef<GuardEntry> Entries,
     B.SetInsertPoint(UnknownBB);
     auto *TrackedTy = cast<ArrayType>(TrackedSlots->getValueType());
     Value *TrackedIndex =
-        trackedSlotIndex(B, LiveVPtrSlot, "morok.vti.unknown");
+        trackedSlotIndex(B, LiveVPtrSlot, Sched, "morok.vti.unknown");
     Value *TrackedSlotPtr = B.CreateInBoundsGEP(
         TrackedTy, TrackedSlots,
         {ConstantInt::get(IdxTy, 0), TrackedIndex},
@@ -658,52 +681,64 @@ Function *createVerifier(Module &M, ArrayRef<GuardEntry> Entries,
     return Fn;
 }
 
-void hashBytes(std::uint64_t &X, StringRef S) {
+void hashBytes(std::uint64_t &X, StringRef S, std::uint64_t Mul) {
     for (char Ch : S) {
         X ^= static_cast<std::uint64_t>(static_cast<unsigned char>(Ch));
-        X *= 0x100000001B3ULL;
+        X *= Mul;
     }
 }
 
-void hashConstantId(std::uint64_t &X, Constant *C) {
+void hashConstantId(std::uint64_t &X, Constant *C, const VtiSchedule &Sched) {
     if (!C) {
-        X ^= 0x421E0D7BAA78F90BULL;
-        X *= 0x100000001B3ULL;
+        X ^= Sched.cookie_null_tag;
+        X *= Sched.cookie_mul;
         return;
     }
     if (auto *GV = dyn_cast<GlobalValue>(C->stripPointerCasts())) {
-        hashBytes(X, GV->getName());
+        hashBytes(X, GV->getName(), Sched.cookie_mul);
         return;
     }
     if (auto *CE = dyn_cast<ConstantExpr>(C)) {
-        hashBytes(X, CE->getOpcodeName());
+        hashBytes(X, CE->getOpcodeName(), Sched.cookie_mul);
         for (const Use &Op : CE->operands())
             if (auto *Child = dyn_cast<Constant>(Op.get()))
-                hashConstantId(X, Child);
+                hashConstantId(X, Child, Sched);
         return;
     }
     X ^= static_cast<std::uint64_t>(C->getValueID());
-    X *= 0x100000001B3ULL;
+    X *= Sched.cookie_mul;
 }
 
 std::uint64_t entryCookie(Constant *AddressPoint, std::uint64_t SlotOffset,
-                          Constant *Target) {
-    std::uint64_t X = 0xCBF29CE484222325ULL;
-    hashConstantId(X, AddressPoint);
-    X ^= SlotOffset + kSlotMix + (X << 6) + (X >> 2);
-    hashConstantId(X, Target);
-    X ^= 0xA73B5D1CE4E5B9ULL;
-    X ^= X >> 33;
-    X *= kHashMul1;
-    X ^= X >> 33;
-    X *= kHashMul2;
-    X ^= X >> 33;
-    return X;
+                          Constant *Target, const VtiSchedule &Sched) {
+    std::uint64_t X = Sched.cookie_seed;
+    hashConstantId(X, AddressPoint, Sched);
+    X ^= SlotOffset + Sched.slot_mix + (X << 6) + (X >> 2);
+    hashConstantId(X, Target, Sched);
+    X ^= Sched.cookie_final_xor;
+    return Sched.verify_mix.eval(X);
+}
+
+std::uint64_t deriveModuleSeed(const Module &M) {
+    std::uint64_t H = 0x51A7E29D3C04B861ULL;
+    for (unsigned char C : M.getModuleIdentifier()) {
+        H ^= C;
+        H *= 0x9E3779B185EBCA87ULL;
+    }
+    for (const GlobalVariable &GV : M.globals()) {
+        if (!isVTableGlobal(GV))
+            continue;
+        for (unsigned char C : GV.getName()) {
+            H ^= C;
+            H *= 0x9E3779B185EBCA87ULL;
+        }
+    }
+    return H ? H : 1ULL;
 }
 
 } // namespace
 
-bool vtableIntegrityModule(Module &M) {
+bool vtableIntegrityModule(Module &M, ir::IRRandom &rng) {
     const DataLayout &DL = M.getDataLayout();
     const std::uint64_t PtrSize = DL.getPointerSize(0);
     if (PtrSize == 0)
@@ -730,6 +765,7 @@ bool vtableIntegrityModule(Module &M) {
     if (Sites.empty())
         return false;
 
+    const VtiSchedule Sched = makeVtiSchedule(rng);
     std::vector<GuardEntry> Entries;
     std::set<std::tuple<Constant *, std::uint64_t, Constant *>> Seen;
     std::set<CallBase *> Instrumented;
@@ -748,7 +784,8 @@ bool vtableIntegrityModule(Module &M) {
                 break;
             Entries.push_back(
                 {Info.address_point, Site.slot_offset, Target,
-                 entryCookie(Info.address_point, Site.slot_offset, Target)});
+                 entryCookie(Info.address_point, Site.slot_offset, Target,
+                             Sched)});
         }
         if (HasExpectedTarget)
             Instrumented.insert(Site.call);
@@ -758,12 +795,17 @@ bool vtableIntegrityModule(Module &M) {
     if (Entries.empty() || Instrumented.empty())
         return false;
 
+    for (std::size_t I = Entries.size(); I > 1; --I) {
+        const std::size_t J = rng.range(static_cast<std::uint32_t>(I));
+        std::swap(Entries[I - 1], Entries[J]);
+    }
+
     GlobalVariable *TrackedSlots = trackedSlotTable(M);
-    Function *Verifier = createVerifier(M, Entries, TrackedSlots);
+    Function *Verifier = createVerifier(M, Entries, TrackedSlots, Sched);
     auto *I64 = Type::getInt64Ty(M.getContext());
     bool Changed = false;
     if (!VPtrStores.arm.empty()) {
-        Function *Remember = createSlotRemember(M, TrackedSlots);
+        Function *Remember = createSlotRemember(M, TrackedSlots, Sched);
         Changed = instrumentVPtrStores(VPtrStores, Remember);
     }
     for (const DispatchSite &Site : Sites) {
@@ -777,6 +819,12 @@ bool vtableIntegrityModule(Module &M) {
         Changed = true;
     }
     return Changed;
+}
+
+bool vtableIntegrityModule(Module &M) {
+    auto eng = core::Xoshiro256pp::fromSeed(deriveModuleSeed(M));
+    ir::IRRandom rng(eng);
+    return vtableIntegrityModule(M, rng);
 }
 
 PreservedAnalyses VTableIntegrityPass::run(Module &M, ModuleAnalysisManager &) {

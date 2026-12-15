@@ -17,6 +17,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <initializer_list>
+#include <set>
 #include <string>
 
 using namespace llvm;
@@ -186,67 +187,82 @@ TEST_CASE("mbaFunction is deterministic for a fixed seed") {
     CHECK_FALSE(verifyModule(*MB));
 }
 
-TEST_CASE("mbaFunction rewrites add into an xor/and/shl identity") {
-    LLVMContext ctx;
-    auto M = parse(ctx, kSingleAdd);
-    Function *F = M->getFunction("just_add");
-    REQUIRE(F);
+TEST_CASE("mbaFunction rewrites add across multiple polymorphic identities") {
+    std::set<std::string> variants;
+    for (std::uint64_t seed = 1; seed <= 16; ++seed) {
+        LLVMContext ctx;
+        auto M = parse(ctx, kSingleAdd);
+        Function *F = M->getFunction("just_add");
+        REQUIRE(F);
 
-    auto rng = makeRng(0x10);
-    CHECK(morok::passes::mbaFunction(
-        *F, morok::passes::MbaParams{
-                .probability = 100, .layers = 1, .heuristic = false},
-        rng));
-    // (a ^ b) + 2*(a & b): one xor, one and, one shl (the *2), one outer add.
-    CHECK(countOpcode(*M, Instruction::Xor) == 1u);
-    CHECK(countOpcode(*M, Instruction::And) == 1u);
-    CHECK(countOpcode(*M, Instruction::Shl) == 1u);
-    CHECK(countOpcode(*M, Instruction::Add) == 1u);
-    CHECK_FALSE(verifyModule(*M));
+        auto rng = makeRng(seed);
+        CHECK(morok::passes::mbaFunction(
+            *F, morok::passes::MbaParams{
+                    .probability = 100, .layers = 1, .heuristic = false},
+            rng));
+        CHECK(F->getInstructionCount() > 2u);
+        CHECK_FALSE(verifyModule(*M));
+        std::string text;
+        raw_string_ostream os(text);
+        M->print(os, nullptr);
+        variants.insert(std::move(text));
+    }
+    CHECK(variants.size() >= 3u);
 }
 
-TEST_CASE("mbaFunction eliminates the and opcode via De Morgan") {
-    LLVMContext ctx;
-    auto M = parse(ctx, kSingleAnd);
-    Function *F = M->getFunction("just_and");
-    REQUIRE(F);
+TEST_CASE("mbaFunction rewrites and across multiple polymorphic identities") {
+    std::set<std::string> variants;
+    for (std::uint64_t seed = 1; seed <= 16; ++seed) {
+        LLVMContext ctx;
+        auto M = parse(ctx, kSingleAnd);
+        Function *F = M->getFunction("just_and");
+        REQUIRE(F);
 
-    auto rng = makeRng(0x20);
-    CHECK(morok::passes::mbaFunction(
-        *F, morok::passes::MbaParams{
-                .probability = 100, .layers = 1, .heuristic = false},
-        rng));
-    // ~((~a) | (~b)): three nots (xor -1) plus one or, and no and remains.
-    CHECK(countOpcode(*M, Instruction::And) == 0u);
-    CHECK(countOpcode(*M, Instruction::Or) == 1u);
-    CHECK(countOpcode(*M, Instruction::Xor) == 3u);
-    CHECK_FALSE(verifyModule(*M));
+        auto rng = makeRng(seed);
+        CHECK(morok::passes::mbaFunction(
+            *F, morok::passes::MbaParams{
+                    .probability = 100, .layers = 1, .heuristic = false},
+            rng));
+        CHECK(F->getInstructionCount() > 2u);
+        CHECK_FALSE(verifyModule(*M));
+        std::string text;
+        raw_string_ostream os(text);
+        M->print(os, nullptr);
+        variants.insert(std::move(text));
+    }
+    CHECK(variants.size() >= 3u);
 }
 
-TEST_CASE("mbaFunction rewrites a constant shift-left into a multiply") {
-    LLVMContext ctx;
-    auto M = parse(ctx, kConstShl);
-    Function *F = M->getFunction("const_shl");
-    REQUIRE(F);
+TEST_CASE("mbaFunction rewrites a constant shift-left across diverse forms") {
+    bool sawPlainMulBy8 = false;
+    bool sawBlindedMulBy8 = false;
+    for (std::uint64_t seed = 1; seed <= 16; ++seed) {
+        LLVMContext ctx;
+        auto M = parse(ctx, kConstShl);
+        Function *F = M->getFunction("const_shl");
+        REQUIRE(F);
 
-    auto rng = makeRng(0x30);
-    CHECK(morok::passes::mbaFunction(
-        *F, morok::passes::MbaParams{
-                .probability = 100, .layers = 1, .heuristic = false},
-        rng));
-    // a << 3  ==  a * 8: the shift is gone, replaced by a constant multiply.
-    CHECK(countOpcode(*M, Instruction::Shl) == 0u);
-    CHECK(countOpcode(*M, Instruction::Mul) == 1u);
-
-    Instruction *mulI = nullptr;
-    for (Instruction &I : instructions(*F))
-        if (I.getOpcode() == Instruction::Mul) {
-            mulI = &I;
-            break;
-        }
-    REQUIRE(mulI != nullptr);
-    CHECK(instructionHasConstantOperand(mulI, 8));
-    CHECK_FALSE(verifyModule(*M));
+        auto rng = makeRng(seed);
+        CHECK(morok::passes::mbaFunction(
+            *F, morok::passes::MbaParams{
+                    .probability = 100, .layers = 1, .heuristic = false},
+            rng));
+        CHECK(countOpcode(*M, Instruction::Shl) == 0u);
+        CHECK(countOpcode(*M, Instruction::Mul) >= 1u);
+        bool hasMul8 = false;
+        for (Instruction &I : instructions(*F))
+            if (I.getOpcode() == Instruction::Mul &&
+                instructionHasConstantOperand(&I, 8))
+                hasMul8 = true;
+        CHECK(hasMul8);
+        if (countOpcode(*M, Instruction::Sub) == 0u)
+            sawPlainMulBy8 = true;
+        else
+            sawBlindedMulBy8 = true;
+        CHECK_FALSE(verifyModule(*M));
+    }
+    CHECK(sawPlainMulBy8);
+    CHECK(sawBlindedMulBy8);
 }
 
 TEST_CASE("mbaFunction leaves a variable shift amount unchanged") {

@@ -13,6 +13,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -123,15 +124,60 @@ bool flattenControlFlow(Function &F, IRRandom &rng,
 
     IRBuilder<> dispB(dispatch);
     LoadInst *stateLoad = dispB.CreateLoad(i32, stateVar, "fla.cur");
-    SwitchInst *sw = dispB.CreateSwitch(stateLoad, defaultBB,
-                                        static_cast<unsigned>(blocks.size()));
 
     UncondBrInst::Create(dispatch, backEdge);
     UncondBrInst::Create(backEdge, defaultBB);
 
-    for (BasicBlock *bb : blocks) {
+    // Shuffle physical block layout order so textual BB order never leaks CFG.
+    std::vector<BasicBlock *> shuffled = blocks;
+    for (std::size_t i = shuffled.size(); i > 1; --i) {
+        const std::size_t j = rng.range(static_cast<std::uint32_t>(i));
+        std::swap(shuffled[i - 1], shuffled[j]);
+    }
+    for (BasicBlock *bb : shuffled)
         bb->moveBefore(backEdge);
-        sw->addCase(ConstantInt::get(i32, encodedIdOf[bb]), bb);
+
+    // Seed-selected dispatcher topology: either a 2-level split dispatcher
+    // (binary partition on encoded state ID feeding two sub-switches) or a
+    // classic single switch with shuffled case order.
+    if (shuffled.size() >= 4 && rng.chance(50)) {
+        std::vector<BasicBlock *> byId = shuffled;
+        std::sort(byId.begin(), byId.end(), [&](BasicBlock *a, BasicBlock *b) {
+            return encodedIdOf[a] < encodedIdOf[b];
+        });
+        const std::size_t mid = byId.size() / 2;
+        const std::uint32_t pivot = encodedIdOf[byId[mid]];
+
+        BasicBlock *dispLo =
+            BasicBlock::Create(ctx, "fla.dispatch.lo", &F, backEdge);
+        BasicBlock *dispHi =
+            BasicBlock::Create(ctx, "fla.dispatch.hi", &F, backEdge);
+        if (rng.chance(50)) {
+            Value *isLo = dispB.CreateICmpULT(
+                stateLoad, ConstantInt::get(i32, pivot), "fla.split.lt");
+            dispB.CreateCondBr(isLo, dispLo, dispHi);
+        } else {
+            Value *isHi = dispB.CreateICmpUGE(
+                stateLoad, ConstantInt::get(i32, pivot), "fla.split.ge");
+            dispB.CreateCondBr(isHi, dispHi, dispLo);
+        }
+
+        IRBuilder<> loB(dispLo);
+        SwitchInst *swLo =
+            loB.CreateSwitch(stateLoad, defaultBB, static_cast<unsigned>(mid));
+        for (std::size_t i = 0; i < mid; ++i)
+            swLo->addCase(ConstantInt::get(i32, encodedIdOf[byId[i]]), byId[i]);
+
+        IRBuilder<> hiB(dispHi);
+        SwitchInst *swHi = hiB.CreateSwitch(
+            stateLoad, defaultBB, static_cast<unsigned>(byId.size() - mid));
+        for (std::size_t i = mid; i < byId.size(); ++i)
+            swHi->addCase(ConstantInt::get(i32, encodedIdOf[byId[i]]), byId[i]);
+    } else {
+        SwitchInst *sw = dispB.CreateSwitch(
+            stateLoad, defaultBB, static_cast<unsigned>(shuffled.size()));
+        for (BasicBlock *bb : shuffled)
+            sw->addCase(ConstantInt::get(i32, encodedIdOf[bb]), bb);
     }
 
     for (BasicBlock *bb : blocks) {

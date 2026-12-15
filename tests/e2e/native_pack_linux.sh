@@ -54,8 +54,8 @@ clean_out="$($TMP/clean)"
 [ "$packed_out" = "$clean_out" ]
 
 if strings -a "$TMP/packed" | grep -Eq \
-    'morok[_\.]npack|native_pack|native-pack-result'; then
-  echo "native-pack labels or protected user strings survived in the ELF" >&2
+    'morok[_\.]npack|native_pack|native-pack-result|expand 32-byte k'; then
+  echo "native-pack labels, ChaCha sigma, or protected user strings survived in the ELF" >&2
   exit 1
 fi
 
@@ -66,6 +66,8 @@ import sys
 
 path = sys.argv[1]
 data = bytearray(open(path, "rb").read())
+if struct.pack("<Q", 0x9f4a7c15d3e26b81) in data:
+    raise SystemExit("static native-pack cookie domain survived in the ELF")
 phoff = struct.unpack_from("<Q", data, 32)[0]
 phentsz, phnum = struct.unpack_from("<HH", data, 54)
 loads = []
@@ -85,17 +87,20 @@ def file_to_vaddr(offset, size):
             return vaddr + offset - fileoff
     return None
 
-domain = 0x9f4a7c15d3e26b81
+MASK64 = (1 << 64) - 1
 found = None
 for meta in range(0, len(data) - 128 + 1, 8):
-    version, flags = struct.unpack_from("<II", data, meta + 16)
-    if version != 1 or flags != 1:
+    raw_version, raw_flags = struct.unpack_from("<II", data, meta + 16)
+    salt_hi0, salt_hi1 = struct.unpack_from("<II", data, meta + 120)
+    if (raw_version ^ salt_hi0) != 1 or (raw_flags ^ salt_hi1) != 1:
         continue
+    m0, m1 = struct.unpack_from("<QQ", data, meta)
     delta = struct.unpack_from("<q", data, meta + 24)[0]
     length = struct.unpack_from("<Q", data, meta + 32)[0]
     tag0 = struct.unpack_from("<Q", data, meta + 56)[0]
     cookie = struct.unpack_from("<Q", data, meta + 72)[0]
-    salt0 = struct.unpack_from("<Q", data, meta + 112)[0]
+    salt0, salt1 = struct.unpack_from("<QQ", data, meta + 112)
+    domain = (salt1 ^ (((m0 ^ m1) * (salt0 | 1)) & MASK64)) & MASK64
     meta_vaddr = file_to_vaddr(meta, 128)
     if meta_vaddr is None or length == 0 or length % 65536 != 0:
         continue

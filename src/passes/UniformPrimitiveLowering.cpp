@@ -13,6 +13,7 @@
 #include "morok/passes/UniformPrimitiveLowering.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "morok/passes/ArithmeticTables.hpp"
 
@@ -106,7 +107,8 @@ GlobalVariable *createTargetTable(Function &F, ArrayRef<BasicBlock *> Targets) {
 
 Value *
 selectedIndex(Builder &B, Instruction &Term,
-              const std::unordered_map<BasicBlock *, std::uint32_t> &ID) {
+              const std::unordered_map<BasicBlock *, std::uint32_t> &ID,
+              ir::IRRandom &rng) {
     auto *I32 = B.getInt32Ty();
 
     if (auto *Br = dyn_cast<UncondBrInst>(&Term))
@@ -119,27 +121,37 @@ selectedIndex(Builder &B, Instruction &Term,
     }
 
     auto *Sw = cast<SwitchInst>(&Term);
+    SmallVector<std::pair<ConstantInt *, BasicBlock *>, 16> Cases;
+    for (auto It = Sw->case_begin(), End = Sw->case_end(); It != End; ++It)
+        Cases.push_back({It->getCaseValue(), It->getCaseSuccessor()});
+    for (std::size_t I = Cases.size(); I > 1; --I) {
+        const std::size_t J = rng.range(static_cast<std::uint32_t>(I));
+        std::swap(Cases[I - 1], Cases[J]);
+    }
     Value *Index = ConstantInt::get(I32, ID.at(Sw->getDefaultDest()));
     Value *Cond = Sw->getCondition();
-    for (auto It = Sw->case_begin(), End = Sw->case_end(); It != End; ++It) {
-        Value *Match =
-            B.CreateICmpEQ(Cond, It->getCaseValue(), "morok.uniform.case");
-        Index = B.CreateSelect(
-            Match, ConstantInt::get(I32, ID.at(It->getCaseSuccessor())), Index,
-            "morok.uniform.index");
+    for (const auto &[Val, Dest] : Cases) {
+        Value *Match = B.CreateICmpEQ(Cond, Val, "morok.uniform.case");
+        Index = B.CreateSelect(Match, ConstantInt::get(I32, ID.at(Dest)),
+                               Index, "morok.uniform.index");
     }
     return Index;
 }
 
 void lowerBranchSite(
     BranchSite &Site, GlobalVariable *Table,
-    const std::unordered_map<BasicBlock *, std::uint32_t> &ID) {
+    const std::unordered_map<BasicBlock *, std::uint32_t> &ID,
+    ir::IRRandom &rng) {
     Instruction *Term = Site.term;
+    Module &M = *Term->getModule();
     Builder B(Term);
     auto *I32 = B.getInt32Ty();
     auto *PtrTy = PointerType::getUnqual(Term->getContext());
     auto *TableTy = cast<ArrayType>(Table->getValueType());
-    Value *Index = selectedIndex(B, *Term, ID);
+    Value *Index = selectedIndex(B, *Term, ID, rng);
+    Value *Oz = ir::emitOpaqueZero(B, M, rng, I32, Index, "morok.uni.oz");
+    Index = rng.chance(50) ? B.CreateXor(Index, Oz, "morok.uniform.idx.ent")
+                           : B.CreateAdd(Index, Oz, "morok.uniform.idx.ent");
     Value *Slot =
         B.CreateInBoundsGEP(TableTy, Table, {ConstantInt::get(I32, 0), Index},
                             "morok.uniform.slot");
@@ -183,13 +195,19 @@ bool lowerBranches(Function &F, const UniformLowerParams &Params,
         for (BasicBlock *Succ : Site.successors)
             addUnique(Targets, Succ);
 
+    // Shuffle target slots so table indices are seed-dependent.
+    for (std::size_t I = Targets.size(); I > 1; --I) {
+        const std::size_t J = rng.range(static_cast<std::uint32_t>(I));
+        std::swap(Targets[I - 1], Targets[J]);
+    }
+
     std::unordered_map<BasicBlock *, std::uint32_t> ID;
     for (std::uint32_t I = 0; I < Targets.size(); ++I)
         ID[Targets[I]] = I;
 
     GlobalVariable *Table = createTargetTable(F, Targets);
     for (BranchSite &Site : Selected)
-        lowerBranchSite(Site, Table, ID);
+        lowerBranchSite(Site, Table, ID, rng);
     return true;
 }
 

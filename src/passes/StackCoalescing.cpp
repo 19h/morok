@@ -179,8 +179,11 @@ Value *makeOffsetValue(Module &M, IRBuilder<NoFolder> &B, std::uint64_t offset,
 
     std::uint64_t key = rng.next();
     if (key == 0)
-        key = 0x9E3779B97F4A7C15ull;
-    const std::uint64_t encoded = offset ^ key;
+        key = rng.next() | 1ull;
+    const std::uint32_t codec = rng.range(3u);
+    const std::uint64_t encoded = codec == 0u   ? (offset ^ key)
+                                  : codec == 1u ? (offset + key)
+                                                : (offset - key);
 
     auto *GV = new GlobalVariable(
         M, i64, /*isConstant=*/false, GlobalValue::PrivateLinkage,
@@ -190,7 +193,12 @@ Value *makeOffsetValue(Module &M, IRBuilder<NoFolder> &B, std::uint64_t offset,
 
     LoadInst *loaded =
         B.CreateLoad(i64, GV, /*isVolatile=*/true, "morok.stack.off.enc");
-    return B.CreateXor(loaded, ConstantInt::get(i64, key), "morok.stack.off");
+    Value *keyV = ConstantInt::get(i64, key);
+    if (codec == 0u)
+        return B.CreateXor(loaded, keyV, "morok.stack.off");
+    if (codec == 1u)
+        return B.CreateSub(loaded, keyV, "morok.stack.off");
+    return B.CreateAdd(loaded, keyV, "morok.stack.off");
 }
 
 std::optional<std::uint64_t> layoutSlots(std::vector<Slot> &slots,

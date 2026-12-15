@@ -14,6 +14,7 @@
 #include "morok/passes/NonInvertibleState.hpp"
 
 #include "morok/ir/ControlFlowFlattener.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Constants.h"
@@ -33,42 +34,54 @@ namespace {
 
 constexpr std::uint32_t kLossMask = 0x7fffffffu;
 
-std::uint32_t rotl32(std::uint32_t X, unsigned R) {
-    R &= 31u;
-    return R == 0 ? X : static_cast<std::uint32_t>((X << R) | (X >> (32 - R)));
-}
+struct HashRoundParams {
+    std::uint32_t salt = 0;
+    std::uint32_t add = 0;
+    std::uint64_t mul = 1;
+    unsigned shift = 7;
+};
 
-std::uint32_t roundSalt(std::uint32_t Key, std::uint32_t Round) {
-    return Key + 0x9e3779b9u * (Round + 1u) + 0x7f4a7c15u;
-}
+struct NonInvertibleSchedule {
+    std::uint32_t key = 1;
+    std::uint32_t fix_xor = 1;
+    std::vector<HashRoundParams> rounds;
+};
 
-std::uint64_t roundMul(std::uint32_t Key, std::uint32_t Round) {
-    const std::uint32_t Hi =
-        rotl32(Key ^ 0x85ebca6bu, 3u + (Round * 7u)) | 1u;
-    const std::uint32_t Lo =
-        (0xc2b2ae35u + 0x27d4eb2fu * (Round + 1u)) | 1u;
-    return (static_cast<std::uint64_t>(Hi) << 32u) |
-           static_cast<std::uint64_t>(Lo);
-}
-
-std::uint32_t encodeStateId(std::uint32_t Raw, std::uint32_t Key,
-                            std::uint32_t Rounds) {
-    std::uint32_t X = Raw ^ Key;
+NonInvertibleSchedule makeSchedule(std::uint32_t Rounds, ir::IRRandom &rng) {
+    NonInvertibleSchedule S;
+    do {
+        S.key = static_cast<std::uint32_t>(rng.next()) | 1u;
+    } while (S.key == 0);
+    S.fix_xor = (static_cast<std::uint32_t>(rng.next()) & kLossMask) | 1u;
     const std::uint32_t Count = std::max<std::uint32_t>(Rounds, 1u);
+    S.rounds.reserve(Count);
     for (std::uint32_t R = 0; R < Count; ++R) {
-        X ^= roundSalt(Key, R);
-        const std::uint64_t Wide =
-            static_cast<std::uint64_t>(X) * roundMul(Key, R);
+        HashRoundParams RP;
+        RP.salt = static_cast<std::uint32_t>(rng.next());
+        RP.add = static_cast<std::uint32_t>(rng.next());
+        RP.mul = rng.next() | (1ULL << 32) | 1ULL;
+        RP.shift = 5u + rng.range(13u);
+        S.rounds.push_back(RP);
+    }
+    return S;
+}
+
+std::uint32_t encodeStateId(std::uint32_t Raw,
+                            const NonInvertibleSchedule &S) {
+    std::uint32_t X = Raw ^ S.key;
+    for (const HashRoundParams &RP : S.rounds) {
+        X ^= RP.salt;
+        const std::uint64_t Wide = static_cast<std::uint64_t>(X) * RP.mul;
         X = static_cast<std::uint32_t>(Wide) ^
             static_cast<std::uint32_t>(Wide >> 32u);
-        X ^= X >> (5u + (R % 11u));
-        X += roundSalt(Key ^ 0xa5a5a5a5u, R);
+        X ^= X >> RP.shift;
+        X += RP.add;
         X &= kLossMask;
     }
-    X ^= Key & kLossMask;
+    X ^= S.key & kLossMask;
     X &= kLossMask;
     if (X == Raw)
-        X = (X ^ 0x5bd1e995u) & kLossMask;
+        X = (X ^ S.fix_xor) & kLossMask;
     return X;
 }
 
@@ -220,8 +233,8 @@ Value *mixedToken(IRBuilder<NoFolder> &B, AllocaInst *StateVar,
     return Token;
 }
 
-Value *shadowedCancel(IRBuilder<NoFolder> &B, AllocaInst *Shadow,
-                      Value *Token) {
+Value *shadowedCancel(IRBuilder<NoFolder> &B, Module &M, AllocaInst *Shadow,
+                      Value *Token, ir::IRRandom &rng) {
     auto *I32 = B.getInt32Ty();
     Token = B.CreateFreeze(Token, "nistate.token.freeze");
     Value *Slot0 = shadowSlot(B, Shadow, 0, "nistate.shadow.slot0");
@@ -240,47 +253,45 @@ Value *shadowedCancel(IRBuilder<NoFolder> &B, AllocaInst *Shadow,
     auto *Bv = B.CreateLoad(I32, Slot1, "nistate.shadow.b");
     Bv->setVolatile(true);
     Bv->setAlignment(Align(4));
-    return B.CreateXor(A, Bv, "nistate.cancel");
+    Value *Diff = (rng.range(2) == 0) ? B.CreateXor(A, Bv, "nistate.diff")
+                                      : B.CreateSub(A, Bv, "nistate.diff");
+    Value *Oz = ir::emitOpaqueZero(B, M, rng, I32, Token, "nistate.oz");
+    return B.CreateXor(Diff, Oz, "nistate.cancel");
 }
 
-Value *hashValue(IRBuilder<NoFolder> &B, Value *Input, std::uint32_t Key,
-                 std::uint32_t Rounds) {
+Value *hashValue(IRBuilder<NoFolder> &B, Value *Input,
+                 const NonInvertibleSchedule &S) {
     auto *I32 = B.getInt32Ty();
     auto *I64 = B.getInt64Ty();
-    Value *X = B.CreateXor(Input, ConstantInt::get(I32, Key),
+    Value *X = B.CreateXor(Input, ConstantInt::get(I32, S.key),
                            "nistate.hash.seed");
-    const std::uint32_t Count = std::max<std::uint32_t>(Rounds, 1u);
 
-    for (std::uint32_t R = 0; R < Count; ++R) {
-        X = B.CreateXor(X, ConstantInt::get(I32, roundSalt(Key, R)),
-                        "nistate.hash.salt");
-        Value *Wide = B.CreateMul(
-            B.CreateZExt(X, I64, "nistate.hash.ext"),
-            ConstantInt::get(I64, roundMul(Key, R)), "nistate.hash.wide");
+    for (const HashRoundParams &RP : S.rounds) {
+        X = B.CreateXor(X, ConstantInt::get(I32, RP.salt), "nistate.hash.salt");
+        Value *Wide = B.CreateMul(B.CreateZExt(X, I64, "nistate.hash.ext"),
+                                  ConstantInt::get(I64, RP.mul),
+                                  "nistate.hash.wide");
         Value *Lo = B.CreateTrunc(Wide, I32, "nistate.hash.lo");
         Value *Hi = B.CreateTrunc(
             B.CreateLShr(Wide, ConstantInt::get(I64, 32),
                          "nistate.hash.high.shift"),
             I32, "nistate.hash.hi");
         X = B.CreateXor(Lo, Hi, "nistate.hash.fold");
-        X = B.CreateXor(
-            X, B.CreateLShr(X, ConstantInt::get(I32, 5u + (R % 11u)),
-                            "nistate.hash.diffuse.shift"),
-            "nistate.hash.diffuse");
-        X = B.CreateAdd(
-            X, ConstantInt::get(I32, roundSalt(Key ^ 0xa5a5a5a5u, R)),
-            "nistate.hash.add");
+        X = B.CreateXor(X,
+                        B.CreateLShr(X, ConstantInt::get(I32, RP.shift),
+                                     "nistate.hash.diffuse.shift"),
+                        "nistate.hash.diffuse");
+        X = B.CreateAdd(X, ConstantInt::get(I32, RP.add), "nistate.hash.add");
         X = B.CreateAnd(X, ConstantInt::get(I32, kLossMask),
                         "nistate.hash.loss");
     }
 
-    X = B.CreateXor(X, ConstantInt::get(I32, Key & kLossMask),
+    X = B.CreateXor(X, ConstantInt::get(I32, S.key & kLossMask),
                     "nistate.hash.final");
     X = B.CreateAnd(X, ConstantInt::get(I32, kLossMask),
                     "nistate.hash.final.loss");
     Value *Fixed = B.CreateAnd(
-        B.CreateXor(X, ConstantInt::get(I32, 0x5bd1e995u),
-                    "nistate.hash.eq.fix"),
+        B.CreateXor(X, ConstantInt::get(I32, S.fix_xor), "nistate.hash.eq.fix"),
         ConstantInt::get(I32, kLossMask), "nistate.hash.eq.loss");
     X = B.CreateSelect(B.CreateICmpEQ(X, Input, "nistate.hash.eq"), Fixed, X,
                        "nistate.hash.disjoint");
@@ -292,11 +303,8 @@ Value *hashValue(IRBuilder<NoFolder> &B, Value *Input, std::uint32_t Key,
 bool nonInvertibleStateFunction(Function &F,
                                 const NonInvertibleStateParams &params,
                                 ir::IRRandom &rng) {
-    std::uint32_t Key = 0;
-    do {
-        Key = static_cast<std::uint32_t>(rng.next()) | 1u;
-    } while (Key == 0);
     const std::uint32_t Rounds = std::max<std::uint32_t>(params.rounds, 1u);
+    const NonInvertibleSchedule Sched = makeSchedule(Rounds, rng);
 
     AllocaInst *Shadow = nullptr;
     return ir::flattenControlFlow(
@@ -309,14 +317,18 @@ bool nonInvertibleStateFunction(Function &F,
             IRBuilder<NoFolder> B(PlainB.GetInsertBlock(),
                                   PlainB.GetInsertPoint());
             Value *RawTarget = selectedTarget(B, Succ);
-            Value *Token =
-                mixedToken(B, StateVar, CurrentId, Succ, params, rng, Key);
-            Value *Input = B.CreateXor(RawTarget, shadowedCancel(B, Shadow, Token),
-                                       "nistate.hash.input");
-            return hashValue(B, Input, Key, Rounds);
+            Value *Token = mixedToken(B, StateVar, CurrentId, Succ, params, rng,
+                                      Sched.key);
+            Value *Cancel =
+                shadowedCancel(B, *F.getParent(), Shadow, Token, rng);
+            Value *Input =
+                (rng.range(2) == 0)
+                    ? B.CreateXor(RawTarget, Cancel, "nistate.hash.input")
+                    : B.CreateAdd(RawTarget, Cancel, "nistate.hash.input");
+            return hashValue(B, Input, Sched);
         },
-        [Key, Rounds](std::uint32_t LogicalId) -> std::uint32_t {
-            return encodeStateId(LogicalId, Key, Rounds);
+        [&Sched](std::uint32_t LogicalId) -> std::uint32_t {
+            return encodeStateId(LogicalId, Sched);
         });
 }
 

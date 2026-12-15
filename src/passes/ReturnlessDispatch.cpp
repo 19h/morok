@@ -160,27 +160,57 @@ bool qualifiesForMustTail(Function &F, CallInst &CI) {
     return true;
 }
 
-GlobalVariable *makeTargetSlot(Module &M, Function *Callee) {
-    auto *I64 = Type::getInt64Ty(M.getContext());
-    auto *GV = new GlobalVariable(
+struct MaskedSlot {
+    GlobalVariable *slot = nullptr;
+    GlobalVariable *key = nullptr;
+    std::uint64_t salt = 0;
+    bool use_add = false;
+};
+
+MaskedSlot makeTargetSlot(Module &M, Function *Callee, ir::IRRandom &rng) {
+    LLVMContext &Ctx = M.getContext();
+    auto *I8 = Type::getInt8Ty(Ctx);
+    auto *I64 = Type::getInt64Ty(Ctx);
+    // Positive 14-bit addend keeps @Callee + Addend valid across ELF, Mach-O
+    // chained fixups, and COFF relocations while hiding the exact entry pointer.
+    const std::uint64_t Addend = 16u + rng.range(0x3FF0u);
+    const std::uint64_t Salt = rng.next();
+    const bool UseAdd = rng.range(2) == 0;
+    Constant *BiasedPtr = ConstantExpr::getGetElementPtr(
+        I8, Callee, ConstantInt::get(I64, Addend));
+    auto *Slot = new GlobalVariable(
         M, I64, /*isConstant=*/true, GlobalValue::PrivateLinkage,
-        ConstantExpr::getPtrToInt(Callee, I64), "morok.retless.slot");
-    GV->setAlignment(Align(8));
-    appendToCompilerUsed(M, {GV});
-    return GV;
+        ConstantExpr::getPtrToInt(BiasedPtr, I64), "morok.retless.slot");
+    Slot->setAlignment(Align(8));
+    const std::uint64_t EncKey = UseAdd ? (Addend + Salt) : (Addend ^ Salt);
+    auto *Key = new GlobalVariable(
+        M, I64, /*isConstant=*/false, GlobalValue::PrivateLinkage,
+        ConstantInt::get(I64, EncKey), "morok.retless.key");
+    Key->setAlignment(Align(8));
+    appendToCompilerUsed(M, {Slot, Key});
+    return {Slot, Key, Salt, UseAdd};
 }
 
-void rewriteSite(Module &M, const Site &S) {
+void rewriteSite(Module &M, const Site &S, ir::IRRandom &rng) {
     CallInst *CI = S.call;
     IRBuilder<> B(CI);
     auto *I64 = B.getInt64Ty();
     auto *PtrTy = PointerType::getUnqual(M.getContext());
 
-    GlobalVariable *Slot = makeTargetSlot(M, CI->getCalledFunction());
-    LoadInst *Enc = B.CreateLoad(I64, Slot, /*isVolatile=*/true,
+    MaskedSlot MS = makeTargetSlot(M, CI->getCalledFunction(), rng);
+    LoadInst *Enc = B.CreateLoad(I64, MS.slot, /*isVolatile=*/true,
                                  "morok.retless.enc");
     Enc->setAlignment(Align(8));
-    Value *Target = B.CreateIntToPtr(Enc, PtrTy, "morok.retless.target");
+    LoadInst *KeyRaw = B.CreateLoad(I64, MS.key, /*isVolatile=*/true,
+                                    "morok.retless.key.load");
+    KeyRaw->setAlignment(Align(8));
+    Value *Offset = MS.use_add
+                        ? B.CreateSub(KeyRaw, ConstantInt::get(I64, MS.salt),
+                                      "morok.retless.off")
+                        : B.CreateXor(KeyRaw, ConstantInt::get(I64, MS.salt),
+                                      "morok.retless.off");
+    Value *Decoded = B.CreateSub(Enc, Offset, "morok.retless.dec");
+    Value *Target = B.CreateIntToPtr(Decoded, PtrTy, "morok.retless.target");
 
     CI->setCalledOperand(Target);
     CI->setTailCallKind(S.tail_kind);
@@ -225,7 +255,7 @@ bool returnlessDispatchFunction(Function &F, const ReturnlessParams &params,
 
     Module &M = *F.getParent();
     for (const Site &S : Sites)
-        rewriteSite(M, S);
+        rewriteSite(M, S, rng);
     return true;
 }
 

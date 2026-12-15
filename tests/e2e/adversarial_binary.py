@@ -21,15 +21,19 @@ from pathlib import Path
 
 SC_MAGIC = 0xA7D13C5E9000C3B2
 SC_MANIFEST_SIZE = 72
+SC_MANIFEST_V3_SIZE = 96
 MG_MAGIC = 0x8E21B7C4005AF10D
 MG_HEADER_SIZE = 24
+MG_HEADER_V4_SIZE = 48
 MG_RECORD_V2_SIZE = 32
 MG_RECORD_V3_SIZE = 56
+MG_RECORD_V4_SIZE = 64
 MG_UNSEALED_CODE_SIZE = 0xFFFFFFFF
 CKD_MAGIC = 0xC30D5B11A6E48F27
 CKD_HEADER_SIZE = 16
 CKD_RECORD_V1_SIZE = 72
 CKD_RECORD_V2_SIZE = 88
+CKD_RECORD_V3_SIZE = 120
 CKD_MAX_REGION_BYTES = 32
 CKD_UNSEALED_CODE_SIZE = 0xFFFFFFFF
 MASK64 = 0xFFFFFFFFFFFFFFFF
@@ -79,6 +83,10 @@ class Manifest:
     expected_hash: int
     target: int
     code_size: int
+    version: int = 2
+    hash_mul0: int = 0
+    hash_mul1: int = 0
+    hash_params: int = 0
 
 
 @dataclass
@@ -92,6 +100,9 @@ class MgNodeManifest:
     native_expected: int
     seed: int
     expected_hash: int
+    seed_salt: int = 0
+    seed_mul: int = 0
+    seed_rot: int = 0
 
 
 @dataclass
@@ -101,6 +112,9 @@ class MgManifest:
     region_size: int
     coverage_depth: int
     nodes: list[MgNodeManifest]
+    hash_mul0: int = 0
+    hash_mul1: int = 0
+    hash_params: int = 0
 
 
 @dataclass
@@ -119,6 +133,10 @@ class CkdNodeManifest:
     seal_salt: int
     rot: int
     region_bytes: int
+    step_mul: int = 0x9E3779B97F4A7C15
+    seal_mul0: int = 0xFF51AFD7ED558CCD
+    seal_mul1: int = 0xC4CEB9FE1A85EC53
+    shift_pack: int = 0
 
 
 @dataclass
@@ -345,7 +363,9 @@ class Binary:
                 continue
             version = self.u32(off + 8)
             region_size = self.u32(off + 32)
-            if version != 2 or region_size == 0 or region_size > 1 << 20:
+            if version not in (2, 3) or region_size == 0 or region_size > 1 << 20:
+                continue
+            if version == 3 and off + SC_MANIFEST_V3_SIZE > len(self.data):
                 continue
             region = self.decode_pointer(self.u64(off + 16))
             expected = self.decode_pointer(self.u64(off + 24))
@@ -360,6 +380,10 @@ class Binary:
                 expected_hash=self.u64(off + 48),
                 target=target,
                 code_size=code_size,
+                version=version,
+                hash_mul0=self.u64(off + 72) if version == 3 else 0,
+                hash_mul1=self.u64(off + 80) if version == 3 else 0,
+                hash_params=self.u32(off + 88) if version == 3 else 0,
             )
             if (
                 self.fileoff_for_addr(m.region) is not None
@@ -386,20 +410,29 @@ class Binary:
             region_size = self.u32(off + 16)
             coverage = self.u32(off + 20)
             if version == 2:
+                header_size = MG_HEADER_SIZE
                 record_size = MG_RECORD_V2_SIZE
             elif version == 3:
+                header_size = MG_HEADER_SIZE
                 record_size = MG_RECORD_V3_SIZE
+            elif version == 4:
+                header_size = MG_HEADER_V4_SIZE
+                record_size = MG_RECORD_V4_SIZE
             else:
                 continue
             if count == 0 or count > 1024 or region_size == 0 or region_size > 1 << 20:
                 continue
-            total_size = MG_HEADER_SIZE + count * record_size
+            total_size = header_size + count * record_size
             if off + total_size > len(self.data):
                 continue
 
+            hash_mul0 = self.u64(off + 24) if version == 4 else 0
+            hash_mul1 = self.u64(off + 32) if version == 4 else 0
+            hash_params = self.u32(off + 40) if version == 4 else 0
+
             nodes: list[MgNodeManifest] = []
             for i in range(count):
-                rec = off + MG_HEADER_SIZE + i * record_size
+                rec = off + header_size + i * record_size
                 region = self.decode_pointer(self.u64(rec))
                 expected = self.decode_pointer(self.u64(rec + 8))
                 if (
@@ -432,19 +465,37 @@ class Binary:
                     or self.fileoff_for_addr(native_expected) is None
                 ):
                     continue
-                nodes.append(
-                    MgNodeManifest(
-                        offset=rec,
-                        index=i,
-                        region=region,
-                        expected=expected,
-                        target=target,
-                        code_size=code_size,
-                        native_expected=native_expected,
-                        seed=self.u64(rec + 40),
-                        expected_hash=self.u64(rec + 48),
+                if version == 4:
+                    nodes.append(
+                        MgNodeManifest(
+                            offset=rec,
+                            index=i,
+                            region=region,
+                            expected=expected,
+                            target=target,
+                            code_size=code_size,
+                            native_expected=native_expected,
+                            seed=0,
+                            expected_hash=0,
+                            seed_salt=self.u64(rec + 40),
+                            seed_mul=self.u64(rec + 48),
+                            seed_rot=self.u32(rec + 56),
+                        )
                     )
-                )
+                else:
+                    nodes.append(
+                        MgNodeManifest(
+                            offset=rec,
+                            index=i,
+                            region=region,
+                            expected=expected,
+                            target=target,
+                            code_size=code_size,
+                            native_expected=native_expected,
+                            seed=self.u64(rec + 40),
+                            expected_hash=self.u64(rec + 48),
+                        )
+                    )
             if nodes:
                 found.append(
                     MgManifest(
@@ -453,6 +504,9 @@ class Binary:
                         region_size=region_size,
                         coverage_depth=coverage,
                         nodes=nodes,
+                        hash_mul0=hash_mul0,
+                        hash_mul1=hash_mul1,
+                        hash_params=hash_params,
                     )
                 )
         return found
@@ -470,9 +524,14 @@ class Binary:
                 continue
             version = self.u32(off + 8)
             count = self.u32(off + 12)
-            if version not in (1, 2) or count == 0 or count > 4096:
+            if version not in (1, 2, 3) or count == 0 or count > 4096:
                 continue
-            record_size = CKD_RECORD_V2_SIZE if version == 2 else CKD_RECORD_V1_SIZE
+            if version == 3:
+                record_size = CKD_RECORD_V3_SIZE
+            elif version == 2:
+                record_size = CKD_RECORD_V2_SIZE
+            else:
+                record_size = CKD_RECORD_V1_SIZE
             total_size = CKD_HEADER_SIZE + count * record_size
             if off + total_size > len(self.data):
                 continue
@@ -486,7 +545,26 @@ class Binary:
 
                 encoded = manifest_ptr(0)
                 code_size = manifest_ptr(8)
-                if version == 2:
+                step_mul = 0x9E3779B97F4A7C15
+                seal_mul0 = 0xFF51AFD7ED558CCD
+                seal_mul1 = 0xC4CEB9FE1A85EC53
+                shift_pack = 0
+                if version == 3:
+                    seal_state = manifest_ptr(16)
+                    dispatcher = manifest_ptr(24)
+                    site = manifest_ptr(32)
+                    target = manifest_ptr(40)
+                    salt = self.u64(rec + 48)
+                    mul = self.u64(rec + 56)
+                    add = self.u64(rec + 64)
+                    seal_salt = self.u64(rec + 72)
+                    step_mul = self.u64(rec + 80)
+                    seal_mul0 = self.u64(rec + 88)
+                    seal_mul1 = self.u64(rec + 96)
+                    rot = self.u32(rec + 104)
+                    region_bytes = self.u32(rec + 108)
+                    shift_pack = self.u32(rec + 112)
+                elif version == 2:
                     seal_state = manifest_ptr(16)
                     dispatcher = manifest_ptr(24)
                     site = manifest_ptr(32)
@@ -513,7 +591,7 @@ class Binary:
                 if require_patchable and (
                     self.fileoff_for_addr(encoded) is None
                     or self.fileoff_for_addr(code_size) is None
-                    or (version == 2 and self.fileoff_for_addr(seal_state) is None)
+                    or (version >= 2 and self.fileoff_for_addr(seal_state) is None)
                     or self.fileoff_for_addr(dispatcher) is None
                     or self.fileoff_for_addr(target) is None
                     or region_bytes == 0
@@ -537,6 +615,10 @@ class Binary:
                         seal_salt=seal_salt,
                         rot=rot,
                         region_bytes=region_bytes,
+                        step_mul=step_mul,
+                        seal_mul0=seal_mul0,
+                        seal_mul1=seal_mul1,
+                        shift_pack=shift_pack,
                     )
                 )
             if nodes:
@@ -587,10 +669,36 @@ def hash_step(h: int, b: int) -> int:
     return h & 0xFFFFFFFFFFFFFFFF
 
 
+def hash_step_recipe(h: int, b: int, mul0: int, mul1: int, packed: int) -> int:
+    s0 = packed & 0xFF
+    s1 = (packed >> 8) & 0xFF
+    rot = (packed >> 16) & 0xFF
+    mode = (packed >> 24) & 0xFF
+    x = ((h + b) if (mode & 1) else (h ^ b)) & MASK64
+    if mode & 2:
+        x = rotl64_ckd(x, rot)
+    x = (x * (mul0 | 1)) & MASK64
+    x ^= x >> (s0 & 63)
+    if not (mode & 2):
+        x = rotl64_ckd(x, rot)
+    x = (x * (mul1 | 1)) & MASK64
+    x ^= x >> (s1 & 63)
+    return x & MASK64
+
+
 def hash_bytes(blob: bytes, seed: int) -> int:
     h = seed & 0xFFFFFFFFFFFFFFFF
     for b in blob:
         h = hash_step(h, b)
+    return h
+
+
+def hash_bytes_recipe(
+    blob: bytes, seed: int, mul0: int, mul1: int, packed: int
+) -> int:
+    h = seed & MASK64
+    for b in blob:
+        h = hash_step_recipe(h, b, mul0, mul1, packed)
     return h
 
 
@@ -606,50 +714,86 @@ def rotl64_ckd(value: int, amount: int) -> int:
     return ((value << sh) | (value >> (64 - sh))) & MASK64
 
 
-def ckd_site_hash(blob: bytes, site_delta: int, node: CkdNodeManifest) -> int:
+def ckd_site_hash(
+    blob: bytes, site_delta: int, node: CkdNodeManifest, version: int = 2
+) -> int:
+    av_shift = (node.shift_pack & 0xFF) if version >= 3 else 29
+    step_mul = node.step_mul if version >= 3 else 0x9E3779B97F4A7C15
     h = (node.salt ^ site_delta) & MASK64
     for i, b in enumerate(blob):
-        salted = (
-            b + node.add + ((0x9E3779B97F4A7C15 * i) & MASK64)
-        ) & MASK64
+        salted = (b + node.add + ((step_mul * i) & MASK64)) & MASK64
         h ^= salted
         h = (h * (node.mul | 1)) & MASK64
         h = rotl64_ckd(h, (node.rot + i) & 63)
         h = (h + site_delta) & MASK64
-        h ^= h >> 29
+        h ^= h >> av_shift
         h &= MASK64
     return h
 
 
-def ckd_seal_mix(value: int) -> int:
-    value ^= value >> 33
-    value = (value * 0xFF51AFD7ED558CCD) & MASK64
-    value ^= value >> 29
-    value = (value * 0xC4CEB9FE1A85EC53) & MASK64
-    value ^= value >> 32
+def ckd_seal_mix(
+    value: int,
+    mul0: int = 0xFF51AFD7ED558CCD,
+    mul1: int = 0xC4CEB9FE1A85EC53,
+    s0: int = 33,
+    s1: int = 29,
+    s2: int = 32,
+) -> int:
+    value ^= value >> s0
+    value = (value * mul0) & MASK64
+    value ^= value >> s1
+    value = (value * mul1) & MASK64
+    value ^= value >> s2
     return value & MASK64
 
 
 def ckd_seal_state(
-    encoded: int, code_size: int, site_delta: int, target_delta: int, node: CkdNodeManifest
+    encoded: int,
+    code_size: int,
+    site_delta: int,
+    target_delta: int,
+    node: CkdNodeManifest,
+    version: int = 2,
 ) -> int:
+    if version >= 3:
+        mul0 = node.seal_mul0
+        mul1 = node.seal_mul1
+        s0 = (node.shift_pack >> 8) & 0xFF
+        s1 = (node.shift_pack >> 16) & 0xFF
+        s2 = (node.shift_pack >> 24) & 0xFF
+    else:
+        mul0 = 0xFF51AFD7ED558CCD
+        mul1 = 0xC4CEB9FE1A85EC53
+        s0, s1, s2 = 33, 29, 32
+
+    def mix(v: int) -> int:
+        return ckd_seal_mix(v, mul0, mul1, s0, s1, s2)
+
     h = (encoded ^ node.seal_salt) & MASK64
-    h = ckd_seal_mix(h ^ code_size)
-    h = ckd_seal_mix((h + site_delta) & MASK64)
-    h = ckd_seal_mix(h ^ target_delta)
-    h = ckd_seal_mix((h + node.salt) & MASK64)
-    h = ckd_seal_mix(h ^ (node.mul | 1))
-    h = ckd_seal_mix((h + node.add) & MASK64)
+    h = mix(h ^ code_size)
+    h = mix((h + site_delta) & MASK64)
+    h = mix(h ^ target_delta)
+    h = mix((h + node.salt) & MASK64)
+    h = mix(h ^ (node.mul | 1))
+    h = mix((h + node.add) & MASK64)
     shape = ((node.rot & 0xFFFFFFFF) << 32) | (node.region_bytes & 0xFFFFFFFF)
-    h = ckd_seal_mix(h ^ shape)
+    h = mix(h ^ shape)
     return h or 0xA5A5D13C5EEDC0DE
 
 
-def mg_native_seed(region_hash: int, index: int) -> int:
-    salt = (0xD6E8FEB86659FD93 + index * 0x100000001B3) & MASK64
-    mul = (0x94D049BB133111EB + index * 0x9E37) & MASK64
+def mg_native_seed(
+    region_hash: int, index: int, node: MgNodeManifest | None = None, version: int = 3
+) -> int:
+    if version >= 4 and node is not None:
+        salt = node.seed_salt & MASK64
+        mul = node.seed_mul & MASK64
+        rot = node.seed_rot
+    else:
+        salt = (0xD6E8FEB86659FD93 + index * 0x100000001B3) & MASK64
+        mul = (0x94D049BB133111EB + index * 0x9E37) & MASK64
+        rot = 17 + index * 11
     mixed = ((region_hash ^ salt) * mul) & MASK64
-    return (rotl64_value(region_hash, 17 + index * 11) ^ mixed) & MASK64
+    return (rotl64_value(region_hash, rot) ^ mixed) & MASK64
 
 
 def resign_macho(binary: "Binary", path: Path) -> None:
@@ -714,17 +858,30 @@ def seal(path: Path, window: int, cover_timing_stubs: bool = False) -> int:
         if code_len <= 0:
             continue
         code = bytes(binary.data[target_off : target_off + code_len])
-        expected = hash_bytes(code, hash_bytes(region, m.seed))
+        if m.version >= 3:
+            reg_h = hash_bytes_recipe(
+                region, m.seed, m.hash_mul0, m.hash_mul1, m.hash_params
+            )
+            expected = hash_bytes_recipe(
+                code, reg_h, m.hash_mul0, m.hash_mul1, m.hash_params
+            )
+        else:
+            expected = hash_bytes(code, hash_bytes(region, m.seed))
         binary.put_u64(expected_off, expected)
         binary.put_u32(code_size_off, code_len)
         binary.put_u64(m.offset + 40, 0)
         binary.put_u64(m.offset + 48, 0)
+        if m.version >= 3:
+            binary.put_u64(m.offset + 72, 0)
+            binary.put_u64(m.offset + 80, 0)
+            binary.put_u32(m.offset + 88, 0)
         sealed_sc += 1
 
     sealed_mg = 0
     for manifest in binary.find_mg_manifests():
-        if manifest.version != 3:
+        if manifest.version not in (3, 4):
             continue
+        sealed_any = False
         for node in manifest.nodes:
             expected_off = binary.fileoff_for_addr(node.expected)
             target_seg = binary.segment_for_addr(node.target)
@@ -744,12 +901,31 @@ def seal(path: Path, window: int, cover_timing_stubs: bool = False) -> int:
                 continue
             code = bytes(binary.data[target_off : target_off + code_len])
             region_hash = binary.u64(expected_off)
-            native_expected = hash_bytes(code, mg_native_seed(region_hash, node.index))
+            native_seed = mg_native_seed(
+                region_hash, node.index, node, manifest.version
+            )
+            if manifest.version >= 4:
+                native_expected = hash_bytes_recipe(
+                    code,
+                    native_seed,
+                    manifest.hash_mul0,
+                    manifest.hash_mul1,
+                    manifest.hash_params,
+                )
+            else:
+                native_expected = hash_bytes(code, native_seed)
             binary.put_u64(native_expected_off, native_expected)
             binary.put_u32(code_size_off, code_len)
             binary.put_u64(node.offset + 40, 0)
             binary.put_u64(node.offset + 48, 0)
+            if manifest.version >= 4:
+                binary.put_u32(node.offset + 56, 0)
             sealed_mg += 1
+            sealed_any = True
+        if sealed_any and manifest.version >= 4:
+            binary.put_u64(manifest.offset + 24, 0)
+            binary.put_u64(manifest.offset + 32, 0)
+            binary.put_u32(manifest.offset + 40, 0)
 
     sealed_ckd = 0
     for manifest in binary.find_ckd_manifests():
@@ -758,12 +934,12 @@ def seal(path: Path, window: int, cover_timing_stubs: bool = False) -> int:
             code_size_off = binary.fileoff_for_addr(node.code_size)
             seal_state_off = (
                 binary.fileoff_for_addr(node.seal_state)
-                if manifest.version == 2
+                if manifest.version >= 2
                 else None
             )
             if encoded_off is None or code_size_off is None:
                 continue
-            if manifest.version == 2 and seal_state_off is None:
+            if manifest.version >= 2 and seal_state_off is None:
                 continue
             if node.region_bytes == 0 or node.region_bytes > window:
                 continue
@@ -772,19 +948,33 @@ def seal(path: Path, window: int, cover_timing_stubs: bool = False) -> int:
                 continue
             site_delta = (node.site - node.dispatcher) & MASK64
             target_delta = (node.target - node.dispatcher) & MASK64
-            encoded = (target_delta + ckd_site_hash(code, site_delta, node)) & MASK64
+            encoded = (
+                target_delta
+                + ckd_site_hash(code, site_delta, node, manifest.version)
+            ) & MASK64
             binary.put_u64(encoded_off, encoded)
             binary.put_u32(code_size_off, node.region_bytes)
-            if manifest.version == 2:
+            if manifest.version >= 2:
                 seal_value = ckd_seal_state(
-                    encoded, node.region_bytes, site_delta, target_delta, node
+                    encoded,
+                    node.region_bytes,
+                    site_delta,
+                    target_delta,
+                    node,
+                    manifest.version,
                 )
                 binary.put_u64(seal_state_off, seal_value)
             # Do not rewrite pointer fields in Mach-O manifests: they
             # participate in dyld chained-fixup metadata on arm64 and zeroing
             # them can break later GOT binds on the same page.  Scrub only the
             # scalar hash material needed to recompute the encoded target.
-            if manifest.version == 2:
+            if manifest.version == 3:
+                for rel in (48, 56, 64, 72, 80, 88, 96):
+                    binary.put_u64(node.offset + rel, 0)
+                binary.put_u32(node.offset + 104, 0)
+                binary.put_u32(node.offset + 108, 0)
+                binary.put_u32(node.offset + 112, 0)
+            elif manifest.version == 2:
                 for rel in (48, 56, 64, 72):
                     binary.put_u64(node.offset + rel, 0)
                 binary.put_u32(node.offset + 80, 0)
@@ -810,15 +1000,42 @@ def seal(path: Path, window: int, cover_timing_stubs: bool = False) -> int:
 def postlink_oracle_findings(binary: Binary) -> list[str]:
     findings: list[str] = []
     for m in binary.find_sc_manifests():
-        if m.seed != 0 or m.expected_hash != 0:
+        if (
+            m.seed != 0
+            or m.expected_hash != 0
+            or (
+                m.version >= 3
+                and (m.hash_mul0 != 0 or m.hash_mul1 != 0 or m.hash_params != 0)
+            )
+        ):
             findings.append(
                 f"self-check manifest at file+0x{m.offset:x} retains "
                 "seed/expected_hash"
             )
 
     for manifest in binary.find_mg_manifests():
+        if manifest.version >= 4 and (
+            manifest.hash_mul0 != 0
+            or manifest.hash_mul1 != 0
+            or manifest.hash_params != 0
+        ):
+            findings.append(
+                f"mutual-guard manifest at file+0x{manifest.offset:x} "
+                "retains hash recipe oracle data"
+            )
         for node in manifest.nodes:
-            if node.seed != 0 or node.expected_hash != 0:
+            if (
+                node.seed != 0
+                or node.expected_hash != 0
+                or (
+                    manifest.version >= 4
+                    and (
+                        node.seed_salt != 0
+                        or node.seed_mul != 0
+                        or node.seed_rot != 0
+                    )
+                )
+            ):
                 findings.append(
                     f"mutual-guard manifest at file+0x{manifest.offset:x} "
                     f"node={node.index} "
@@ -826,6 +1043,12 @@ def postlink_oracle_findings(binary: Binary) -> list[str]:
                 )
     for manifest in binary.find_ckd_manifests(require_patchable=False):
         for node in manifest.nodes:
+            v3_oracle = manifest.version >= 3 and (
+                node.step_mul != 0
+                or node.seal_mul0 != 0
+                or node.seal_mul1 != 0
+                or node.shift_pack != 0
+            )
             if (
                 node.salt != 0
                 or node.mul != 0
@@ -833,6 +1056,7 @@ def postlink_oracle_findings(binary: Binary) -> list[str]:
                 or node.seal_salt != 0
                 or node.rot != 0
                 or node.region_bytes != 0
+                or v3_oracle
             ):
                 findings.append(
                     f"caller-keyed-dispatch manifest at file+0x{manifest.offset:x} "

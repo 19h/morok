@@ -152,6 +152,14 @@ add_test(NAME "e2e/cross_build_platform_defaults"
 set_tests_properties("e2e/cross_build_platform_defaults" PROPERTIES
   LABELS "e2e")
 
+# Build-tooling regression: default CLANG/CLANGXX should track the LLVM
+# toolchain recorded in BUILD_DIR/CMakeCache.txt so plugin ABI stays in sync.
+add_test(NAME "e2e/cross_build_compiler_defaults"
+  COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/cross_build_compiler_defaults.sh"
+          "${CMAKE_SOURCE_DIR}/cross_build.sh")
+set_tests_properties("e2e/cross_build_compiler_defaults" PROPERTIES
+  LABELS "e2e")
+
 # Build-tooling regression: an empty Linux -print-sysroot is valid for some
 # GCC-compatible drivers and must not block the compile step.
 add_test(NAME "e2e/cross_build_empty_sysroot"

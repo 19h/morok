@@ -16,6 +16,7 @@
 #include "morok/passes/DataFlowIntegrity.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -56,6 +57,7 @@ struct KeySchedule {
     std::uint32_t mul = 1;
     std::uint32_t add = 0;
     std::uint16_t xork = 0;
+    ir::MixRecipe64 mixer{};
 };
 
 struct Runtime {
@@ -63,6 +65,7 @@ struct Runtime {
     GlobalVariable *region = nullptr;
     GlobalVariable *expected = nullptr;
     std::uint64_t expected_hash = 0;
+    ir::HashStepRecipe64 hash_recipe{};
     bool decoy_state = false;
 };
 
@@ -382,43 +385,22 @@ unsigned tableElementBits(const TableOpSpec &Op) {
     return 16;
 }
 
-std::uint64_t hashStep(std::uint64_t H, std::uint8_t B) {
-    H ^= static_cast<std::uint64_t>(B);
-    H *= 0xff51afd7ed558ccdULL;
-    H ^= H >> 32;
-    H *= 0xc4ceb9fe1a85ec53ULL;
-    H ^= H >> 29;
-    return H;
-}
-
-std::uint64_t hashBytes(ArrayRef<std::uint8_t> Bytes, std::uint64_t Seed) {
-    std::uint64_t H = Seed;
-    for (std::uint8_t B : Bytes)
-        H = hashStep(H, B);
-    return H;
+std::uint64_t hashBytes(ArrayRef<std::uint8_t> Bytes, std::uint64_t Seed,
+                        const ir::HashStepRecipe64 &Recipe) {
+    return Recipe.hashBytes(Bytes, Seed);
 }
 
 std::uint64_t keyAt(std::uint32_t Idx, std::uint64_t Seed,
                     const KeySchedule &Key, unsigned ElementBits) {
     std::uint64_t X = Seed + Key.add;
     X += static_cast<std::uint64_t>(Idx) * Key.mul;
-    X ^= X >> 11;
-    X ^= X >> 29;
+    X = Key.mixer.eval(X);
     return (X ^ Key.xork) & bitMask(ElementBits);
 }
 
-Value *emitHashStep(Builder &B, Value *H, Value *Byte) {
-    auto *I64 = B.getInt64Ty();
-    Value *Wide = B.CreateZExt(Byte, I64, "morok.dfi.hash.byte");
-    Value *X = B.CreateXor(H, Wide, "morok.dfi.hash.mix");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xff51afd7ed558ccdULL),
-                    "morok.dfi.hash.mix");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 32)),
-                    "morok.dfi.hash.mix");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xc4ceb9fe1a85ec53ULL),
-                    "morok.dfi.hash.mix");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                       "morok.dfi.hash.mix");
+Value *emitHashStep(Builder &B, Value *H, Value *Byte,
+                    const ir::HashStepRecipe64 &Recipe) {
+    return Recipe.emitStep(B, H, Byte, "morok.dfi.hash.mix");
 }
 
 Value *emitKey(Builder &B, Value *Idx, Value *Seed, const KeySchedule &Key,
@@ -431,10 +413,7 @@ Value *emitKey(Builder &B, Value *Idx, Value *Seed, const KeySchedule &Key,
         X,
         B.CreateMul(Idx64, ConstantInt::get(I64, Key.mul), "morok.dfi.key.mul"),
         "morok.dfi.key.mix");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 11)),
-                    "morok.dfi.key.mix");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 29)),
-                    "morok.dfi.key.mix");
+    X = Key.mixer.emit(B, X, "morok.dfi.key.mix");
     Value *K = B.CreateTrunc(X, ElementTy, "morok.dfi.key.trunc");
     return B.CreateXor(
         K,
@@ -522,7 +501,8 @@ Value *regionPtr(Builder &B, GlobalVariable *Region, Value *Idx) {
 
 Function *createHashFunction(Module &M, StringRef Suffix,
                              GlobalVariable *Region, GlobalVariable *Expected,
-                             std::uint64_t Seed) {
+                             std::uint64_t Seed,
+                             const ir::HashStepRecipe64 &Recipe) {
     LLVMContext &Ctx = M.getContext();
     auto *I8 = Type::getInt8Ty(Ctx);
     auto *I32 = Type::getInt32Ty(Ctx);
@@ -552,7 +532,7 @@ Function *createHashFunction(Module &M, StringRef Suffix,
         LB.CreateLoad(I8, regionPtr(LB, Region, I), "morok.dfi.region.byte");
     Byte->setVolatile(true);
     Byte->setAlignment(Align(1));
-    Value *NextH = emitHashStep(LB, H, Byte);
+    Value *NextH = emitHashStep(LB, H, Byte, Recipe);
     Value *NextI =
         LB.CreateAdd(I, ConstantInt::get(I32, 1), "morok.dfi.hash.next");
     I->addIncoming(NextI, Loop);
@@ -581,18 +561,22 @@ Runtime createRuntime(Function &F, const DataFlowIntegrityParams &Params,
     std::vector<std::uint8_t> Bytes = randomRegion(RegionSize, Rng);
     Runtime R;
     R.decoy_state = Params.decoy_state;
-    R.expected_hash =
-        hashBytes(ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()), Seed);
+    R.hash_recipe = ir::HashStepRecipe64::generate(Rng);
+    R.expected_hash = hashBytes(
+        ArrayRef<std::uint8_t>(Bytes.data(), Bytes.size()), Seed,
+        R.hash_recipe);
     R.region = createRegion(M, Suffix, Bytes);
     R.expected = createExpected(M, Suffix, R.expected_hash);
-    R.diff = createHashFunction(M, Suffix, R.region, R.expected, Seed);
+    R.diff = createHashFunction(M, Suffix, R.region, R.expected, Seed,
+                                R.hash_recipe);
     return R;
 }
 
 KeySchedule makeKey(Runtime &R, ir::IRRandom &Rng) {
     return {R.expected_hash, static_cast<std::uint32_t>(Rng.next()) | 1u,
             static_cast<std::uint32_t>(Rng.next()),
-            static_cast<std::uint16_t>(Rng.next())};
+            static_cast<std::uint16_t>(Rng.next()),
+            ir::MixRecipe64::generate(Rng)};
 }
 
 GlobalVariable *createTable(Module &M, Function &F, const TableOpSpec &Op,

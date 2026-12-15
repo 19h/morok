@@ -31,6 +31,7 @@ extern const struct morok_npack_meta __morok_npack_meta
     __attribute__((visibility("hidden")));
 
 static const uint8_t morok_npack_key_a[32] = {MOROK_NPACK_KEY_A_BYTES};
+static const uint8_t morok_npack_key_b[32] = {MOROK_NPACK_KEY_B_BYTES};
 static uint32_t morok_npack_state;
 
 static uint32_t np_load32(const uint8_t *p) {
@@ -70,9 +71,14 @@ static void np_qr(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d) {
     *c += *d; *b ^= *c; *b = np_rotl(*b, 7);
 }
 
+static uint8_t np_rotr8(uint8_t v, unsigned n) {
+    return (uint8_t)((v >> n) | (v << (8u - n)));
+}
+
 static void np_chacha_block(const uint8_t key[32], const uint8_t nonce[12],
                             uint32_t counter, uint8_t out[64]) {
-    uint32_t s[16] = {0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u};
+    uint32_t s[16] = {MOROK_NPACK_CHACHA_SIGMA0, MOROK_NPACK_CHACHA_SIGMA1,
+                      MOROK_NPACK_CHACHA_SIGMA2, MOROK_NPACK_CHACHA_SIGMA3};
     uint32_t x[16];
     unsigned i;
     for (i = 0; i != 8; ++i)
@@ -355,10 +361,13 @@ int __morok_npack_open(void) {
         }
     }
 
-    expected_cookie = np_load64(m->tag) ^ m->length ^ np_load64(m->salt) ^
-                      UINT64_C(0x9f4a7c15d3e26b81);
-    if (m->version != 1) goto fail;
-    if (m->flags != 1) goto fail;
+    expected_cookie =
+        np_load64(m->tag) ^ m->length ^ np_load64(m->salt) ^
+        (np_load64(m->salt + 8) ^
+         ((np_load64(m->marker) ^ np_load64(m->marker + 8)) *
+          (np_load64(m->salt) | UINT64_C(1))));
+    if ((m->version ^ np_load32(m->salt + 8)) != 1u) goto fail;
+    if ((m->flags ^ np_load32(m->salt + 12)) != 1u) goto fail;
     if (m->length == 0 || m->length > UINT64_C(0x40000000)) goto fail;
     if (m->begin_delta >= 0) goto fail;
     magnitude = (uint64_t)(-(m->begin_delta + 1)) + 1;
@@ -378,7 +387,12 @@ int __morok_npack_open(void) {
     }
     if (m->cookie != expected_cookie) goto fail;
 
-    for (i = 0; i != 32; ++i) key[i] = morok_npack_key_a[i] ^ m->key_share[i];
+    for (i = 0; i != 32; ++i) {
+        uint8_t combined = (uint8_t)(morok_npack_key_a[i] ^
+                                     morok_npack_key_b[i] ^ m->key_share[i]);
+        key[i] = (uint8_t)(np_rotr8(combined, MOROK_NPACK_KEY_ROT) +
+                           MOROK_NPACK_KEY_ADD);
+    }
     np_make_aad(m, aad);
     np_tag(begin, (size_t)m->length, aad, key, m->nonce, actual);
     if (!np_tag_equal(actual, m->tag)) goto fail_key;

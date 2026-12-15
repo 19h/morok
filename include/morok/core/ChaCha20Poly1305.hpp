@@ -17,7 +17,11 @@ namespace morok::core {
 
 using ChaCha20Key = std::array<std::uint8_t, 32>;
 using ChaCha20Nonce = std::array<std::uint8_t, 12>;
+using ChaCha20Sigma = std::array<std::uint32_t, 4>;
 using Poly1305Tag = std::array<std::uint8_t, 16>;
+
+inline constexpr ChaCha20Sigma kRfc8439Sigma = {
+    0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u};
 
 namespace detail {
 
@@ -62,9 +66,10 @@ constexpr void quarterRound(std::uint32_t &A, std::uint32_t &B,
 
 inline std::array<std::uint8_t, 64>
 chachaBlock(const ChaCha20Key &Key, const ChaCha20Nonce &Nonce,
-            std::uint32_t Counter) noexcept {
+            std::uint32_t Counter,
+            const ChaCha20Sigma &Sigma = kRfc8439Sigma) noexcept {
     std::array<std::uint32_t, 16> State{
-        0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
+        Sigma[0], Sigma[1], Sigma[2], Sigma[3],
     };
     for (unsigned I = 0; I < 8; ++I)
         State[4 + I] = load32(Key.data() + I * 4);
@@ -253,11 +258,12 @@ private:
     std::size_t Leftover_ = 0;
 };
 
-inline Poly1305Tag aeadTag(std::span<const std::uint8_t> Ciphertext,
-                           std::span<const std::uint8_t> Aad,
-                           const ChaCha20Key &Key,
-                           const ChaCha20Nonce &Nonce) noexcept {
-    const auto Block = chachaBlock(Key, Nonce, 0);
+inline Poly1305Tag
+aeadTag(std::span<const std::uint8_t> Ciphertext,
+        std::span<const std::uint8_t> Aad, const ChaCha20Key &Key,
+        const ChaCha20Nonce &Nonce,
+        const ChaCha20Sigma &Sigma = kRfc8439Sigma) noexcept {
+    const auto Block = chachaBlock(Key, Nonce, 0, Sigma);
     std::array<std::uint8_t, 32> PolyKey{};
     std::copy_n(Block.begin(), PolyKey.size(), PolyKey.begin());
     Poly1305 Poly(PolyKey);
@@ -280,10 +286,11 @@ inline Poly1305Tag aeadTag(std::span<const std::uint8_t> Ciphertext,
 inline void chacha20Xor(std::span<std::uint8_t> Bytes,
                         const ChaCha20Key &Key,
                         const ChaCha20Nonce &Nonce,
-                        std::uint32_t Counter = 1) noexcept {
+                        std::uint32_t Counter = 1,
+                        const ChaCha20Sigma &Sigma = kRfc8439Sigma) noexcept {
     std::size_t Offset = 0;
     while (Offset < Bytes.size()) {
-        const auto Block = detail::chachaBlock(Key, Nonce, Counter++);
+        const auto Block = detail::chachaBlock(Key, Nonce, Counter++, Sigma);
         const std::size_t Count = std::min<std::size_t>(64, Bytes.size() - Offset);
         for (std::size_t I = 0; I < Count; ++I)
             Bytes[Offset + I] ^= Block[I];
@@ -293,9 +300,10 @@ inline void chacha20Xor(std::span<std::uint8_t> Bytes,
 
 inline Poly1305Tag chacha20Poly1305Encrypt(
     std::span<std::uint8_t> Plaintext, std::span<const std::uint8_t> Aad,
-    const ChaCha20Key &Key, const ChaCha20Nonce &Nonce) noexcept {
-    chacha20Xor(Plaintext, Key, Nonce, 1);
-    return detail::aeadTag(Plaintext, Aad, Key, Nonce);
+    const ChaCha20Key &Key, const ChaCha20Nonce &Nonce,
+    const ChaCha20Sigma &Sigma = kRfc8439Sigma) noexcept {
+    chacha20Xor(Plaintext, Key, Nonce, 1, Sigma);
+    return detail::aeadTag(Plaintext, Aad, Key, Nonce, Sigma);
 }
 
 inline bool constantTimeEqual(const Poly1305Tag &A,
@@ -309,11 +317,12 @@ inline bool constantTimeEqual(const Poly1305Tag &A,
 inline bool chacha20Poly1305Decrypt(
     std::span<std::uint8_t> Ciphertext, std::span<const std::uint8_t> Aad,
     const ChaCha20Key &Key, const ChaCha20Nonce &Nonce,
-    const Poly1305Tag &Expected) noexcept {
-    const Poly1305Tag Actual = detail::aeadTag(Ciphertext, Aad, Key, Nonce);
+    const Poly1305Tag &Expected,
+    const ChaCha20Sigma &Sigma = kRfc8439Sigma) noexcept {
+    const Poly1305Tag Actual = detail::aeadTag(Ciphertext, Aad, Key, Nonce, Sigma);
     if (!constantTimeEqual(Actual, Expected))
         return false;
-    chacha20Xor(Ciphertext, Key, Nonce, 1);
+    chacha20Xor(Ciphertext, Key, Nonce, 1, Sigma);
     return true;
 }
 

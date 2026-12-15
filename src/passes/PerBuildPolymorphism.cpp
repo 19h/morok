@@ -12,6 +12,7 @@
 #include "morok/passes/PerBuildPolymorphism.hpp"
 
 #include "morok/ir/InstUtil.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -196,15 +197,29 @@ void anchorReturn(Module &M, ReturnInst &RI, ir::IRRandom &Rng) {
     auto *Bv = B.CreateLoad(I64, Salt, "morok.poly.salt.b");
     Bv->setVolatile(true);
     Bv->setAlignment(Align(8));
-    Value *Zero64 = B.CreateXor(A, Bv, "morok.poly.zero64");
+    Value *RawZero = (Rng.range(2) == 0)
+                         ? B.CreateXor(A, Bv, "morok.poly.diff64")
+                         : B.CreateSub(A, Bv, "morok.poly.diff64");
+    Value *Oz = ir::emitOpaqueZero(B, M, Rng, I64, A, "morok.pbz");
+    Value *Zero64 = B.CreateXor(RawZero, Oz, "morok.poly.zero64");
     Value *Zero = castZero(B, Zero64, CarrierTy);
     Value *ValueBits = RI.getOperand(0);
     if (!ReturnTy->isIntegerTy())
         ValueBits = B.CreateBitCast(ValueBits, CarrierTy, "morok.poly.bits");
-    Value *AnchoredBits =
-        B.CreateXor(ValueBits, Zero,
-                    ReturnTy->isIntegerTy() ? "morok.poly.value"
-                                            : "morok.poly.bits.value");
+    const char *BitsName =
+        ReturnTy->isIntegerTy() ? "morok.poly.value" : "morok.poly.bits.value";
+    Value *AnchoredBits = nullptr;
+    switch (Rng.range(3)) {
+    case 0:
+        AnchoredBits = B.CreateXor(ValueBits, Zero, BitsName);
+        break;
+    case 1:
+        AnchoredBits = B.CreateAdd(ValueBits, Zero, BitsName);
+        break;
+    default:
+        AnchoredBits = B.CreateSub(ValueBits, Zero, BitsName);
+        break;
+    }
     Value *AnchoredValue = AnchoredBits;
     if (!ReturnTy->isIntegerTy())
         AnchoredValue =

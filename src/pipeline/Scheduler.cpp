@@ -812,7 +812,7 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
     // Guard those call sites before VM/per-function transforms obscure them.
     if (InitialModuleGrowthOk &&
         config_.passes.vtable_integrity.enabled.value_or(false))
-        changed |= passes::vtableIntegrityModule(M);
+        changed |= passes::vtableIntegrityModule(M, rng);
 
     // Function fission: split user functions into smaller `morok.fission.*`
     // callees BEFORE the per-function obfuscation wave.  The shrunken originals

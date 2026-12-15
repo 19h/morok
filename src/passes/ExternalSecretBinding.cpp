@@ -4,6 +4,8 @@
 
 #include "morok/passes/ExternalSecretBinding.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "morok/passes/RuntimeSeal.hpp"
 #include "morok/runtime/PlatformRuntime.hpp"
 
@@ -83,16 +85,7 @@ Value *mix64(IRBuilderBase &B, Value *X, std::uint64_t Salt,
              const Twine &Name) {
     auto *I64 = B.getInt64Ty();
     X = B.CreateXor(X, ConstantInt::get(I64, Salt), Name + ".salt");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 30)),
-                    Name + ".fold30");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0xBF58476D1CE4E5B9ULL),
-                    Name + ".mul0");
-    X = B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 27)),
-                    Name + ".fold27");
-    X = B.CreateMul(X, ConstantInt::get(I64, 0x94D049BB133111EBULL),
-                    Name + ".mul1");
-    return B.CreateXor(X, B.CreateLShr(X, ConstantInt::get(I64, 31)),
-                       Name + ".fold31");
+    return ir::MixRecipe64::fromSeed(Salt).emit(B, X, Name);
 }
 
 std::optional<std::uint64_t> parseExpectedDigest(StringRef Text) {
@@ -136,7 +129,7 @@ Value *emitRuntimeEpoch(IRBuilder<> &B, Module &M, const Twine &Name) {
 
 bool defineFeed(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
                 GlobalVariable *Seen,
-                bool VirtualizeHelpers) {
+                bool VirtualizeHelpers, ir::IRRandom &Rng) {
     LLVMContext &Ctx = M.getContext();
     auto *I8 = Type::getInt8Ty(Ctx);
     auto *I64 = Type::getInt64Ty(Ctx);
@@ -187,8 +180,8 @@ bool defineFeed(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
     Value *Input = LB.CreateXor(Acc, Domain, "morok.proof.feed.domain");
     Input = LB.CreateXor(Input, I, "morok.proof.feed.index");
     Input = LB.CreateXor(Input, Byte64, "morok.proof.feed.input");
-    Value *NextAcc = mix64(LB, Input, 0x2D358DCCAA6C78A5ULL,
-                           "morok.proof.feed.mix");
+    const std::uint64_t FeedSalt = Rng.next();
+    Value *NextAcc = mix64(LB, Input, FeedSalt, "morok.proof.feed.mix");
     Value *NextI = LB.CreateAdd(I, ConstantInt::get(I64, 1),
                                 "morok.proof.feed.next");
     I->addIncoming(NextI, Loop);
@@ -223,7 +216,8 @@ bool defineFeed(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
 
 bool defineWindow(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
                   GlobalVariable *Seen, std::uint64_t NotBefore,
-                  std::uint64_t NotAfter, bool VirtualizeHelpers) {
+                  std::uint64_t NotAfter, bool VirtualizeHelpers,
+                  ir::IRRandom &Rng) {
     LLVMContext &Ctx = M.getContext();
     auto *I64 = Type::getInt64Ty(Ctx);
     auto *Ty = FunctionType::get(Type::getVoidTy(Ctx),
@@ -249,16 +243,20 @@ bool defineWindow(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
                               "morok.proof.window.before_end");
     Value *InWindow =
         B.CreateAnd(AfterStart, BeforeEnd, "morok.proof.window.in_range");
+    const std::uint64_t OkWord = Rng.next();
+    std::uint64_t BadWord = Rng.next();
+    if (BadWord == OkWord)
+        BadWord ^= 1ULL;
+    const std::uint64_t WinSalt = Rng.next();
     Value *WindowWord = B.CreateSelect(
-        InWindow, ConstantInt::get(I64, 0x7C2F9A13E5D084B6ULL),
-        ConstantInt::get(I64, 0xE19B4D7608C35AF1ULL),
+        InWindow, ConstantInt::get(I64, OkWord), ConstantInt::get(I64, BadWord),
         "morok.proof.window.contribution");
     auto *Acc = B.CreateLoad(I64, Accum, "morok.proof.window.accum");
     Acc->setVolatile(true);
     Acc->setAlignment(Align(8));
     Value *NextAcc = mix64(
-        B, B.CreateXor(Acc, WindowWord, "morok.proof.window.input"),
-        0x4A2F81D95C76B3E0ULL, "morok.proof.window.mix");
+        B, B.CreateXor(Acc, WindowWord, "morok.proof.window.input"), WinSalt,
+        "morok.proof.window.mix");
     auto *StoreAcc = B.CreateStore(NextAcc, Accum);
     StoreAcc->setVolatile(true);
     StoreAcc->setAlignment(Align(8));
@@ -281,7 +279,7 @@ bool defineWindow(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
 bool defineFinish(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
                   GlobalVariable *Seen, std::uint64_t ExpectedDigest,
                   std::uint64_t RequiredMask, bool BindToRuntimeSeal,
-                  bool VirtualizeHelpers) {
+                  bool VirtualizeHelpers, ir::IRRandom &Rng) {
     LLVMContext &Ctx = M.getContext();
     auto *I64 = Type::getInt64Ty(Ctx);
     auto *Ty = FunctionType::get(Type::getVoidTy(Ctx), {I64},
@@ -332,17 +330,19 @@ bool defineFinish(Module &M, GlobalVariable *Accum, GlobalVariable *Mask,
                           "morok.proof.finish.missing.mask");
     Missing = B.CreateXor(Missing, ConstantInt::get(I64, RequiredMask),
                           "morok.proof.finish.missing.required");
-    Missing = B.CreateXor(Missing, ConstantInt::get(I64, 0xD6E8FEB86659FD93ULL),
+    const std::uint64_t MissingTag = Rng.next();
+    const std::uint64_t MissingSalt = Rng.next();
+    const std::uint64_t SealSalt = Rng.next();
+    Missing = B.CreateXor(Missing, ConstantInt::get(I64, MissingTag),
                           "morok.proof.finish.missing.tag");
-    Missing = mix64(B, Missing, 0xE7037ED1A0B428DBULL,
-                    "morok.proof.finish.missing");
+    Missing = mix64(B, Missing, MissingSalt, "morok.proof.finish.missing");
     Missing = B.CreateOr(Missing, ConstantInt::get(I64, 1),
                          "morok.proof.finish.missing.nonzero");
     Value *Contribution = B.CreateSelect(GateOk, SeenDiff, Missing,
                                          "morok.proof.finish.contribution");
     if (BindToRuntimeSeal)
         runtime_seal::foldWord(B, runtime_seal::kExternalProofChannel,
-                               Contribution, 0xC5C9B9F06A4A793DULL,
+                               Contribution, SealSalt,
                                "morok.proof.finish.seal");
     B.CreateRetVoid();
     return true;
@@ -375,15 +375,16 @@ bool externalSecretBindingModule(Module &M,
         RequiredMask |= kEntitlementWindowMask;
 
     bool Changed = false;
-    Changed |= defineFeed(M, Accum, Mask, Seen, Params.virtualize_helpers);
+    Changed |=
+        defineFeed(M, Accum, Mask, Seen, Params.virtualize_helpers, Rng);
     if (HasWindow)
         Changed |= defineWindow(M, Accum, Mask, Seen,
                                 Params.entitlement_not_before_epoch,
                                 Params.entitlement_not_after_epoch,
-                                Params.virtualize_helpers);
+                                Params.virtualize_helpers, Rng);
     Changed |= defineFinish(M, Accum, Mask, Seen, ExpectedDigest, RequiredMask,
                             Params.bind_to_runtime_seal,
-                            Params.virtualize_helpers);
+                            Params.virtualize_helpers, Rng);
     return Changed;
 }
 

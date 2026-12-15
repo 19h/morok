@@ -22,6 +22,7 @@
 #include "morok/passes/Mirage.hpp"
 
 #include "morok/ir/Annotations.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 #include "morok/passes/RuntimeSeal.hpp"
 
 #include "llvm/ADT/SmallPtrSet.h"
@@ -53,8 +54,6 @@ namespace {
 
 using Builder = IRBuilder<NoFolder>;
 
-// KDF domain for the Mirage seal key (arbitrary per-pass constant).
-constexpr std::uint64_t kMirageDomain = 0x4d1'7a9e'c0de'71a5ULL;
 // Bounded DFS budget for the recursion / call-cycle check.
 constexpr std::uint64_t kCycleVisitLimit = 4096;
 
@@ -417,11 +416,9 @@ Function *emitCounterfeit(Function &F, Module &M, unsigned Index,
     const std::uint64_t Rounds = 8 + Rng.range(9);       // 8..16
     const std::uint64_t RetSalt = Rng.next();
     const std::uint64_t CodeRange = 7 + Rng.range(25);   // 7..31 (nonzero rem)
+    const unsigned Archetype = Rng.range(3u);
 
     auto *Entry = BasicBlock::Create(Ctx, "entry", Fake);
-    auto *Header = BasicBlock::Create(Ctx, "round.header", Fake);
-    auto *Body = BasicBlock::Create(Ctx, "round.body", Fake);
-    auto *Latch = BasicBlock::Create(Ctx, "round.latch", Fake);
     auto *Exit = BasicBlock::Create(Ctx, "verdict", Fake);
 
     Builder B(Entry);
@@ -435,34 +432,132 @@ Function *emitCounterfeit(Function &F, Module &M, unsigned Index,
         Acc = B.CreateAdd(Acc, ConstantInt::get(I64, RoundK));
     }
     Value *AccEntry = Acc;
-    B.CreateBr(Header);
+    Value *FinalAcc = nullptr;
 
-    B.SetInsertPoint(Header);
-    auto *Iv = B.CreatePHI(I64, 2, "iv");
-    auto *AccPhi = B.CreatePHI(I64, 2, "acc");
-    Iv->addIncoming(ConstantInt::get(I64, 0), Entry);
-    AccPhi->addIncoming(AccEntry, Entry);
-    Value *Cont = B.CreateICmpULT(Iv, ConstantInt::get(I64, Rounds));
-    B.CreateCondBr(Cont, Body, Exit);
+    if (Archetype == 0u) {
+        // Archetype 0: iterative table-indexed hash/MAC loop.
+        auto *Header = BasicBlock::Create(Ctx, "round.header", Fake);
+        auto *Body = BasicBlock::Create(Ctx, "round.body", Fake);
+        auto *Latch = BasicBlock::Create(Ctx, "round.latch", Fake);
+        B.CreateBr(Header);
 
-    B.SetInsertPoint(Body);
-    Value *TIdx = B.CreateAnd(Iv, ConstantInt::get(I64, Len - 1));
-    Value *Slot =
-        B.CreateInBoundsGEP(ArrTy, Tbl, {ConstantInt::get(I64, 0), TIdx});
-    auto *T = B.CreateLoad(I64, Slot, "t");
-    T->setAlignment(Align(8));
-    Value *Mixed = roundMix(B, Domain, AccPhi, T, Iv, RoundK);
-    B.CreateBr(Latch);
+        B.SetInsertPoint(Header);
+        auto *Iv = B.CreatePHI(I64, 2, "iv");
+        auto *AccPhi = B.CreatePHI(I64, 2, "acc");
+        Iv->addIncoming(ConstantInt::get(I64, 0), Entry);
+        AccPhi->addIncoming(AccEntry, Entry);
+        Value *Cont = B.CreateICmpULT(Iv, ConstantInt::get(I64, Rounds));
+        B.CreateCondBr(Cont, Body, Exit);
 
-    B.SetInsertPoint(Latch);
-    Value *IvNext = B.CreateAdd(Iv, ConstantInt::get(I64, 1));
-    Iv->addIncoming(IvNext, Latch);
-    AccPhi->addIncoming(Mixed, Latch);
-    B.CreateBr(Header);
+        B.SetInsertPoint(Body);
+        Value *TIdx = B.CreateAnd(Iv, ConstantInt::get(I64, Len - 1));
+        Value *Slot =
+            B.CreateInBoundsGEP(ArrTy, Tbl, {ConstantInt::get(I64, 0), TIdx});
+        auto *T = B.CreateLoad(I64, Slot, "t");
+        T->setAlignment(Align(8));
+        Value *Mixed = roundMix(B, Domain, AccPhi, T, Iv, RoundK);
+        B.CreateBr(Latch);
+
+        B.SetInsertPoint(Latch);
+        Value *IvNext = B.CreateAdd(Iv, ConstantInt::get(I64, 1));
+        Iv->addIncoming(IvNext, Latch);
+        AccPhi->addIncoming(Mixed, Latch);
+        B.CreateBr(Header);
+        FinalAcc = AccPhi;
+    } else if (Archetype == 1u) {
+        // Archetype 1: switch-driven 4-state dispatcher machine.
+        auto *Dispatch = BasicBlock::Create(Ctx, "fsm.dispatch", Fake);
+        auto *S0 = BasicBlock::Create(Ctx, "fsm.s0", Fake);
+        auto *S1 = BasicBlock::Create(Ctx, "fsm.s1", Fake);
+        auto *S2 = BasicBlock::Create(Ctx, "fsm.s2", Fake);
+        auto *S3 = BasicBlock::Create(Ctx, "fsm.s3", Fake);
+        auto *Join = BasicBlock::Create(Ctx, "fsm.join", Fake);
+        B.CreateBr(Dispatch);
+
+        B.SetInsertPoint(Dispatch);
+        auto *StepPhi = B.CreatePHI(I64, 2, "step");
+        auto *AccPhi = B.CreatePHI(I64, 2, "acc");
+        StepPhi->addIncoming(ConstantInt::get(I64, 0), Entry);
+        AccPhi->addIncoming(AccEntry, Entry);
+        Value *Done = B.CreateICmpUGE(StepPhi, ConstantInt::get(I64, Rounds));
+        auto *PickBB = BasicBlock::Create(Ctx, "fsm.pick", Fake);
+        B.CreateCondBr(Done, Exit, PickBB);
+
+        B.SetInsertPoint(PickBB);
+        Value *Sel = B.CreateAnd(B.CreateXor(AccPhi, StepPhi),
+                                 ConstantInt::get(I64, 3));
+        auto *SW = B.CreateSwitch(Sel, S3, 3);
+        SW->addCase(ConstantInt::get(I64, 0), S0);
+        SW->addCase(ConstantInt::get(I64, 1), S1);
+        SW->addCase(ConstantInt::get(I64, 2), S2);
+
+        BasicBlock *States[4] = {S0, S1, S2, S3};
+        Value *StateOuts[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (unsigned S = 0; S < 4; ++S) {
+            B.SetInsertPoint(States[S]);
+            Value *TIdx = B.CreateAnd(
+                B.CreateAdd(StepPhi, ConstantInt::get(I64, S)),
+                ConstantInt::get(I64, Len - 1));
+            Value *Slot = B.CreateInBoundsGEP(
+                ArrTy, Tbl, {ConstantInt::get(I64, 0), TIdx});
+            auto *T = B.CreateLoad(I64, Slot, "t");
+            T->setAlignment(Align(8));
+            StateOuts[S] = roundMix(B, (Domain + S) & 3u, AccPhi, T, StepPhi,
+                                    RoundK ^ (static_cast<std::uint64_t>(S) *
+                                              0x1010101ULL));
+            B.CreateBr(Join);
+        }
+
+        B.SetInsertPoint(Join);
+        auto *Merged = B.CreatePHI(I64, 4, "fsm.acc");
+        for (unsigned S = 0; S < 4; ++S)
+            Merged->addIncoming(StateOuts[S], States[S]);
+        Value *NextStep = B.CreateAdd(StepPhi, ConstantInt::get(I64, 1));
+        StepPhi->addIncoming(NextStep, Join);
+        AccPhi->addIncoming(Merged, Join);
+        B.CreateBr(Dispatch);
+        FinalAcc = AccPhi;
+    } else {
+        // Archetype 2: data-dependent two-arm unrolled mixer/LFSR pipeline.
+        auto *ArmLo = BasicBlock::Create(Ctx, "arm.lo", Fake);
+        auto *ArmHi = BasicBlock::Create(Ctx, "arm.hi", Fake);
+        const ir::MixRecipe64 MixLo = ir::MixRecipe64::generate(Rng);
+        const ir::MixRecipe64 MixHi = ir::MixRecipe64::generate(Rng);
+        Value *Bit = B.CreateICmpEQ(B.CreateAnd(AccEntry, ConstantInt::get(I64, 1)),
+                                    ConstantInt::get(I64, 0));
+        B.CreateCondBr(Bit, ArmLo, ArmHi);
+
+        auto buildArm = [&](BasicBlock *ArmBB, const ir::MixRecipe64 &Mix,
+                            unsigned Offset) {
+            B.SetInsertPoint(ArmBB);
+            Value *Cur = AccEntry;
+            for (unsigned Step = 0; Step < 4; ++Step) {
+                Value *Slot = B.CreateInBoundsGEP(
+                    ArrTy, Tbl,
+                    {ConstantInt::get(I64, 0),
+                     ConstantInt::get(I64, (Offset + Step) & (Len - 1))});
+                auto *T = B.CreateLoad(I64, Slot, "t");
+                T->setAlignment(Align(8));
+                Cur = roundMix(B, (Domain + Step) & 3u, Cur, T,
+                               ConstantInt::get(I64, Step + Offset), RoundK);
+                Cur = Mix.emit(B, Cur, "arm.mix");
+            }
+            B.CreateBr(Exit);
+            return Cur;
+        };
+        Value *VLo = buildArm(ArmLo, MixLo, 0);
+        Value *VHi = buildArm(ArmHi, MixHi, 4);
+
+        B.SetInsertPoint(Exit);
+        auto *ExitPhi = B.CreatePHI(I64, 2, "arm.res");
+        ExitPhi->addIncoming(VLo, ArmLo);
+        ExitPhi->addIncoming(VHi, ArmHi);
+        FinalAcc = ExitPhi;
+    }
 
     B.SetInsertPoint(Exit);
     Value *Folded =
-        B.CreateXor(AccPhi, B.CreateLShr(AccPhi, ConstantInt::get(I64, 32)));
+        B.CreateXor(FinalAcc, B.CreateLShr(FinalAcc, ConstantInt::get(I64, 32)));
     Folded = B.CreateXor(Folded, ConstantInt::get(I64, RetSalt));
     Value *RV;
     if (RetTy->isIntegerTy(1)) {
@@ -533,12 +628,6 @@ Value *rotl64(Builder &B, Value *V, unsigned R) {
                       B.CreateLShr(V, ConstantInt::get(I64, 64 - R)));
 }
 
-Value *mixLite(Builder &B, Value *V) {
-    auto *I64 = B.getInt64Ty();
-    Value *X = B.CreateXor(V, B.CreateLShr(V, ConstantInt::get(I64, 31)));
-    return B.CreateMul(X, ConstantInt::get(I64, 0x2545F4914F6CDD1DULL));
-}
-
 // Emit the per-invocation real-clone index in [0, CloneCount).
 Value *emitBaseIndex(Builder &B, Module &M, Function &F, unsigned CloneCount,
                      const MirageParams &P, ir::IRRandom &Rng) {
@@ -563,7 +652,6 @@ Value *emitBaseIndex(Builder &B, Module &M, Function &F, unsigned CloneCount,
                         "mirage.base");
 }
 
-// Zero on a clean seal state, nonzero when any consumed channel is dirty.
 Value *emitDirtyKey(Builder &B, Module &M, ir::IRRandom &Rng) {
     using namespace runtime_seal;
     auto *I64 = B.getInt64Ty();
@@ -582,19 +670,45 @@ Value *emitDirtyKey(Builder &B, Module &M, ir::IRRandom &Rng) {
     AnyDirty = B.CreateOr(
         AnyDirty, B.CreateICmpNE(DTracer, ConstantInt::get(I64, 0)));
 
-    Value *Mixed = B.CreateXor(DAnti, rotl64(B, DEnv, 17));
-    Mixed = B.CreateXor(Mixed, mixLite(B, DTracer));
+    const unsigned RotAmt = 1u + Rng.range(63u);
+    const ir::MixRecipe64 TracerMix = ir::MixRecipe64::generate(Rng);
+    const std::uint64_t Domain = Rng.next() | 1ULL;
+
+    Value *Mixed = B.CreateXor(DAnti, rotl64(B, DEnv, RotAmt));
+    Mixed = B.CreateXor(Mixed, TracerMix.emit(B, DTracer, "mirage.tmix"));
     // Guarantee the seed is nonzero whenever any channel is dirty, so a rare
     // XOR cancellation can never launder a dirty state back to "clean".
     Value *Seed = B.CreateSelect(
         AnyDirty, B.CreateOr(Mixed, ConstantInt::get(I64, 1)),
         ConstantInt::get(I64, 0), "mirage.seed");
-    return emitKdf64(B, Seed, kMirageDomain, "mirage.key");
+    return emitKdf64(B, Seed, Domain, "mirage.key");
 }
 
-// Emit the branchless selection (epoch + seal delta + KDF + table load) into
-// `B` and return the loaded candidate function pointer.
-Value *emitSelection(Builder &B, Function &F, GlobalVariable *Table,
+struct InterleavedTable {
+    GlobalVariable *table = nullptr;
+    GlobalVariable *real_slots = nullptr;
+    GlobalVariable *fake_slots = nullptr;
+    std::uint8_t real_slot_key = 0;
+    std::uint8_t fake_slot_key = 0;
+};
+
+Value *loadMappedSlot(Builder &B, GlobalVariable *SlotMap, unsigned Count,
+                      Value *LogicalIdx, std::uint8_t Key, const Twine &Name) {
+    auto *I8 = B.getInt8Ty();
+    auto *I64 = B.getInt64Ty();
+    auto *ArrTy = ArrayType::get(I8, Count);
+    Value *Ptr = B.CreateInBoundsGEP(ArrTy, SlotMap,
+                                     {ConstantInt::get(I64, 0), LogicalIdx},
+                                     Name + ".ptr");
+    auto *Raw = B.CreateLoad(I8, Ptr, Name + ".enc");
+    Raw->setAlignment(Align(1));
+    Value *Dec = B.CreateXor(Raw, ConstantInt::get(I8, Key), Name + ".dec");
+    return B.CreateZExt(Dec, I64, Name);
+}
+
+// Emit the branchless selection (epoch + seal delta + KDF + interleaved table
+// load) into `B` and return the loaded candidate function pointer.
+Value *emitSelection(Builder &B, Function &F, const InterleavedTable &Tbl,
                      unsigned CloneCount, unsigned FakeCount,
                      const MirageParams &P, ir::IRRandom &Rng, Module &M) {
     LLVMContext &Ctx = M.getContext();
@@ -603,39 +717,42 @@ Value *emitSelection(Builder &B, Function &F, GlobalVariable *Table,
     auto *TableTy = ArrayType::get(PtrTy, CloneCount + FakeCount);
 
     Value *BaseIdx = emitBaseIndex(B, M, F, CloneCount, P, Rng);
+    Value *RealPhysical = loadMappedSlot(B, Tbl.real_slots, CloneCount, BaseIdx,
+                                         Tbl.real_slot_key, "mirage.real.slot");
 
     Value *Idx;
     const bool CounterfeitPath =
         FakeCount > 0 && P.force_route != MirageForceRoute::Real &&
         (P.seal_gated_reality || P.force_route == MirageForceRoute::Fake);
     if (!CounterfeitPath) {
-        Idx = BaseIdx;
+        Idx = RealPhysical;
     } else if (P.force_route == MirageForceRoute::Fake) {
         // Diagnostic build: pin the counterfeit path, still varying which fake.
         Value *Pick = P.per_invocation_epoch
                           ? BaseIdx
                           : ConstantInt::get(I64, Rng.next());
-        Idx = B.CreateAdd(ConstantInt::get(I64, CloneCount),
-                          B.CreateURem(Pick, ConstantInt::get(I64, FakeCount)),
-                          "mirage.idx");
+        Value *FakeLog = B.CreateURem(Pick, ConstantInt::get(I64, FakeCount));
+        Idx = loadMappedSlot(B, Tbl.fake_slots, FakeCount, FakeLog,
+                             Tbl.fake_slot_key, "mirage.idx");
     } else {
         Value *Key = emitDirtyKey(B, M, Rng);
         Value *Dirty = B.CreateICmpNE(Key, ConstantInt::get(I64, 0),
                                       "mirage.dirty");
-        Value *FakeSel =
-            B.CreateAdd(ConstantInt::get(I64, CloneCount),
-                        B.CreateURem(Key, ConstantInt::get(I64, FakeCount)),
-                        "mirage.fake");
-        Idx = B.CreateSelect(Dirty, FakeSel, BaseIdx, "mirage.idx");
+        Value *FakeLog = B.CreateURem(Key, ConstantInt::get(I64, FakeCount),
+                                      "mirage.fake");
+        Value *FakePhysical = loadMappedSlot(
+            B, Tbl.fake_slots, FakeCount, FakeLog, Tbl.fake_slot_key,
+            "mirage.fake.slot");
+        Idx = B.CreateSelect(Dirty, FakePhysical, RealPhysical, "mirage.idx");
     }
 
-    Value *Slot = B.CreateInBoundsGEP(TableTy, Table,
+    Value *Slot = B.CreateInBoundsGEP(TableTy, Tbl.table,
                                       {ConstantInt::get(I64, 0), Idx},
                                       "mirage.slot");
     return B.CreateLoad(PtrTy, Slot, "mirage.target");
 }
 
-void buildHub(Function &F, GlobalVariable *Table, unsigned CloneCount,
+void buildHub(Function &F, const InterleavedTable &Tbl, unsigned CloneCount,
               unsigned FakeCount, const MirageParams &P, ir::IRRandom &Rng,
               Module &M) {
     LLVMContext &Ctx = M.getContext();
@@ -659,7 +776,7 @@ void buildHub(Function &F, GlobalVariable *Table, unsigned CloneCount,
         auto *SelEntry = BasicBlock::Create(Ctx, "entry", Sel);
         Builder SB(SelEntry);
         Value *Target =
-            emitSelection(SB, F, Table, CloneCount, FakeCount, P, Rng, M);
+            emitSelection(SB, F, Tbl, CloneCount, FakeCount, P, Rng, M);
         SB.CreateRet(Target);
     }
 
@@ -727,19 +844,57 @@ bool mirageModule(Module &M, const MirageParams &Params, ir::IRRandom &Rng) {
         for (Function *Fake : Fakes)
             stampCounterfeit(*Fake);
 
-        // Candidate table: [real0..realN-1, fake0..fakeM-1].
+        // Randomly interleave real clones and counterfeits in the candidate
+        // table and publish XOR-masked slot maps so static partitioning of
+        // `[0..N-1]` vs `[N..N+M-1]` is defeated.
         auto *PtrTy = PointerType::get(M.getContext(), 0);
-        std::vector<Constant *> Entries;
-        Entries.reserve(Reals.size() + Fakes.size());
-        for (Function *R : Reals)
-            Entries.push_back(R);
-        for (Function *Fake : Fakes)
-            Entries.push_back(Fake);
+        auto *I8 = Type::getInt8Ty(M.getContext());
+        const unsigned Total =
+            static_cast<unsigned>(Reals.size() + Fakes.size());
+        std::vector<unsigned> Perm(Total);
+        for (unsigned I = 0; I < Total; ++I)
+            Perm[I] = I;
+        for (unsigned I = Total; I > 1; --I)
+            std::swap(Perm[I - 1], Perm[Rng.range(I)]);
+
+        std::vector<Constant *> Entries(Total, nullptr);
+        std::vector<std::uint8_t> RealSlots(Reals.size(), 0);
+        std::vector<std::uint8_t> FakeSlots(Fakes.size(), 0);
+        const auto RealKey = static_cast<std::uint8_t>(Rng.next());
+        const auto FakeKey = static_cast<std::uint8_t>(Rng.next());
+        for (unsigned Pos = 0; Pos < Total; ++Pos) {
+            const unsigned SrcIdx = Perm[Pos];
+            if (SrcIdx < Reals.size()) {
+                Entries[Pos] = Reals[SrcIdx];
+                RealSlots[SrcIdx] =
+                    static_cast<std::uint8_t>(Pos) ^ RealKey;
+            } else {
+                const unsigned FIdx = SrcIdx - static_cast<unsigned>(Reals.size());
+                Entries[Pos] = Fakes[FIdx];
+                FakeSlots[FIdx] =
+                    static_cast<std::uint8_t>(Pos) ^ FakeKey;
+            }
+        }
+
+        InterleavedTable Tbl;
         auto *TableTy = ArrayType::get(PtrTy, Entries.size());
-        auto *Table = newPrivateGlobal(M, TableTy,
-                                       ConstantArray::get(TableTy, Entries),
-                                       F.getName() + ".__mirage.table",
-                                       Align(8), /*Constant=*/true);
+        Tbl.table = newPrivateGlobal(M, TableTy,
+                                     ConstantArray::get(TableTy, Entries),
+                                     F.getName() + ".__mirage.table",
+                                     Align(8), /*Constant=*/true);
+        auto *RealSlotsTy = ArrayType::get(I8, RealSlots.size());
+        Tbl.real_slots = newPrivateGlobal(
+            M, RealSlotsTy, ConstantDataArray::get(M.getContext(), RealSlots),
+            F.getName() + ".__mirage.rslots", Align(1), /*Constant=*/true);
+        Tbl.real_slot_key = RealKey;
+        if (!FakeSlots.empty()) {
+            auto *FakeSlotsTy = ArrayType::get(I8, FakeSlots.size());
+            Tbl.fake_slots = newPrivateGlobal(
+                M, FakeSlotsTy,
+                ConstantDataArray::get(M.getContext(), FakeSlots),
+                F.getName() + ".__mirage.fslots", Align(1), /*Constant=*/true);
+            Tbl.fake_slot_key = FakeKey;
+        }
 
         // Replace F's body with the dispatch hub.
         F.deleteBody();
@@ -755,7 +910,7 @@ bool mirageModule(Module &M, const MirageParams &Params, ir::IRRandom &Rng) {
         // (a thin two-call forwarder gains nothing from them).  Ordinary
         // semantics-preserving obfuscation (bcf/mba/sub/…) still applies.
         stamp(F, {"nomirage", "novm", "nodfi", "noselfcheck", "nomutualguard"});
-        buildHub(F, Table, CloneCount, FakeCount, Params, Rng, M);
+        buildHub(F, Tbl, CloneCount, FakeCount, Params, Rng, M);
 
         Changed = true;
     }

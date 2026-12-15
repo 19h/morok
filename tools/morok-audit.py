@@ -386,7 +386,18 @@ class Auditor:
 
     def audit_sc_manifest(self, path: Path, binary: adv.Binary, manifest: adv.Manifest) -> bool:
         sealed = True
-        if manifest.seed != 0 or manifest.expected_hash != 0:
+        if (
+            manifest.seed != 0
+            or manifest.expected_hash != 0
+            or (
+                manifest.version >= 3
+                and (
+                    manifest.hash_mul0 != 0
+                    or manifest.hash_mul1 != 0
+                    or manifest.hash_params != 0
+                )
+            )
+        ):
             self.emit_finding(
                 "unsealed-manifest",
                 path,
@@ -415,14 +426,28 @@ class Auditor:
         self, path: Path, binary: adv.Binary, manifest: adv.MgManifest, node: adv.MgNodeManifest
     ) -> bool:
         sealed = True
-        if manifest.version != 3:
+        if manifest.version not in (3, 4):
             self.emit_finding(
                 "legacy-mutual-guard-manifest",
                 path,
-                f"mutual-guard manifest file+0x{manifest.offset:x} is not native-sealed v3",
+                f"mutual-guard manifest file+0x{manifest.offset:x} is not native-sealed v3/v4",
             )
             return False
-        if node.seed != 0 or node.expected_hash != 0:
+        if (
+            node.seed != 0
+            or node.expected_hash != 0
+            or (
+                manifest.version >= 4
+                and (
+                    manifest.hash_mul0 != 0
+                    or manifest.hash_mul1 != 0
+                    or manifest.hash_params != 0
+                    or node.seed_salt != 0
+                    or node.seed_mul != 0
+                    or node.seed_rot != 0
+                )
+            )
+        ):
             self.emit_finding(
                 "unsealed-manifest",
                 path,
@@ -458,12 +483,12 @@ class Auditor:
         node: adv.CkdNodeManifest,
     ) -> bool:
         sealed = True
-        if manifest.version != 2:
+        if manifest.version not in (2, 3):
             self.emit_finding(
                 "legacy-ckd-manifest",
                 path,
                 f"caller-keyed-dispatch manifest file+0x{manifest.offset:x} "
-                "is not seal-state v2",
+                "is not seal-state v2/v3",
             )
             sealed = False
         if (
@@ -473,6 +498,15 @@ class Auditor:
             or node.seal_salt != 0
             or node.rot != 0
             or node.region_bytes != 0
+            or (
+                manifest.version >= 3
+                and (
+                    node.step_mul != 0
+                    or node.seal_mul0 != 0
+                    or node.seal_mul1 != 0
+                    or node.shift_pack != 0
+                )
+            )
         ):
             self.emit_finding(
                 "unsealed-manifest",

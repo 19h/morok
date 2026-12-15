@@ -282,15 +282,20 @@ TEST_CASE("perBuildPolymorphismModule wraps returns in volatile zeroing salt loa
     CHECK(loadA->isVolatile());
     CHECK(loadB->isVolatile());
 
-    // salt ^ salt gives a semantic zero, then value ^ zero re-yields the value.
+    // Volatile salt pair produces a semantic zero via one of the polymorphic
+    // zeroing codecs (Xor/Sub/And), then anchors the return value (Xor/Add/Sub).
     auto *zero64 =
         dyn_cast_or_null<BinaryOperator>(findNamedInstruction(*only, "morok.poly.zero64"));
     REQUIRE(zero64 != nullptr);
-    CHECK(zero64->getOpcode() == Instruction::Xor);
+    CHECK((zero64->getOpcode() == Instruction::Xor ||
+           zero64->getOpcode() == Instruction::Sub ||
+           zero64->getOpcode() == Instruction::And));
     auto *anchored =
         dyn_cast_or_null<BinaryOperator>(findNamedInstruction(*only, "morok.poly.value"));
     REQUIRE(anchored != nullptr);
-    CHECK(anchored->getOpcode() == Instruction::Xor);
+    CHECK((anchored->getOpcode() == Instruction::Xor ||
+           anchored->getOpcode() == Instruction::Add ||
+           anchored->getOpcode() == Instruction::Sub));
     CHECK(anchored->getType()->isIntegerTy(32));
 
     CHECK_FALSE(verifyModule(*M));

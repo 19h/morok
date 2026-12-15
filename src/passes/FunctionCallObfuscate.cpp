@@ -26,6 +26,7 @@
 #include "morok/passes/FunctionCallObfuscate.hpp"
 
 #include "morok/core/KnuthHash.hpp"
+#include "morok/ir/PolyPrimitives.hpp"
 #include "morok/ir/SymbolCloak.hpp"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -58,7 +59,6 @@ namespace {
 constexpr std::uint32_t kMaxCallsPerModule = 256;
 constexpr unsigned kResolverFamilyCount = 4;
 constexpr std::uint64_t kFnvOffset = 0xCBF29CE484222325ULL;
-constexpr std::uint64_t kFnvPrime = 0x100000001B3ULL;
 
 // Per-build resolver-family name hash.  Textbook FNV-1a constants are a
 // fingerprint: an analyst recognises them, hashes the libc namespace, and maps
@@ -71,6 +71,12 @@ constexpr std::uint64_t kFnvPrime = 0x100000001B3ULL;
 struct HashKey {
     std::uint64_t offset;
     std::uint64_t prime;
+    std::uint64_t site_add;
+    std::uint64_t site_odd_xor;
+    std::uint64_t site_salt_mul;
+    std::uint64_t site_fallback_xor;
+    unsigned site_rot;
+    ir::MixRecipe64 site_mix;
 };
 using HashKeySet = std::array<HashKey, kResolverFamilyCount>;
 
@@ -83,10 +89,21 @@ std::unordered_map<const Module *, HashKeySet> &hashKeyTable() {
     return T;
 }
 HashKey defaultHashKey(unsigned Family) {
-    const std::uint64_t salt =
-        0x9E3779B97F4A7C15ULL *
+    const std::uint64_t seed =
+        0x4B7E2D91C5A380F1ULL *
         static_cast<std::uint64_t>((Family % kResolverFamilyCount) + 1);
-    return {kFnvOffset ^ salt, (kFnvPrime ^ salt) | 1ull};
+    auto eng = core::Xoshiro256pp::fromSeed(seed);
+    ir::IRRandom rng(eng);
+    HashKey hk;
+    hk.offset = rng.next() | 1ull;
+    hk.prime = rng.next() | 1ull;
+    hk.site_add = rng.next();
+    hk.site_odd_xor = rng.next();
+    hk.site_salt_mul = rng.next() | 1ull;
+    hk.site_fallback_xor = rng.next();
+    hk.site_rot = 5u + rng.range(55u);
+    hk.site_mix = ir::MixRecipe64::generate(rng);
+    return hk;
 }
 void setHashKeys(const Module &M, const HashKeySet &Keys) {
     std::lock_guard<std::mutex> Lock(hashKeyMutex());
@@ -157,51 +174,46 @@ std::uint64_t rotl64Const(std::uint64_t V, unsigned Amount) {
     return (V << Amount) | (V >> (64u - Amount));
 }
 
-std::uint64_t siteHash(std::uint64_t H, std::uint64_t Salt) {
-    H ^= Salt + 0x9E3779B97F4A7C15ULL;
-    H = rotl64Const(H, 23);
-    H *= (Salt ^ 0xD6E8FEB86659FD93ULL) | 1ull;
-    H ^= H >> 29;
-    H += Salt * 0xA24BAED4963EE407ULL;
+std::uint64_t siteHash(std::uint64_t H, std::uint64_t Salt, const HashKey &HK) {
+    H ^= Salt + HK.site_add;
+    H = rotl64Const(H, HK.site_rot);
+    H *= (Salt ^ HK.site_odd_xor) | 1ull;
+    H = HK.site_mix.eval(H);
+    H += Salt * HK.site_salt_mul;
     H ^= H >> 32;
-    return H ? H : ((Salt ^ 0xC2B2AE3D27D4EB4FULL) | 1ull);
+    return H ? H : ((Salt ^ HK.site_fallback_xor) | 1ull);
 }
 
-Value *emitSiteHash(IRBuilder<> &B, Value *H, Value *Salt, const Twine &Name) {
+Value *emitSiteHash(IRBuilder<> &B, Value *H, Value *Salt, const HashKey &HK,
+                    const Twine &Name) {
     auto *I64 = Type::getInt64Ty(B.getContext());
-    H = B.CreateXor(H,
-                    B.CreateAdd(Salt,
-                                ConstantInt::get(I64, 0x9E3779B97F4A7C15ULL),
-                                Name + ".salt"),
-                    Name + ".x");
-    H = B.CreateOr(B.CreateShl(H, ConstantInt::get(I64, 23), Name + ".l"),
-                   B.CreateLShr(H, ConstantInt::get(I64, 41), Name + ".r"),
-                   Name + ".rot");
+    H = B.CreateXor(
+        H, B.CreateAdd(Salt, ConstantInt::get(I64, HK.site_add), Name + ".salt"),
+        Name + ".x");
+    H = B.CreateOr(
+        B.CreateShl(H, ConstantInt::get(I64, HK.site_rot), Name + ".l"),
+        B.CreateLShr(H, ConstantInt::get(I64, 64u - HK.site_rot), Name + ".r"),
+        Name + ".rot");
     Value *Odd = B.CreateOr(
-        B.CreateXor(Salt, ConstantInt::get(I64, 0xD6E8FEB86659FD93ULL),
+        B.CreateXor(Salt, ConstantInt::get(I64, HK.site_odd_xor),
                     Name + ".odd.x"),
         ConstantInt::get(I64, 1), Name + ".odd");
     H = B.CreateMul(H, Odd, Name + ".mul");
-    H = B.CreateXor(H, B.CreateLShr(H, ConstantInt::get(I64, 29)),
-                    Name + ".fold0");
-    H = B.CreateAdd(H,
-                    B.CreateMul(Salt,
-                                ConstantInt::get(I64, 0xA24BAED4963EE407ULL),
-                                Name + ".salt.mul"),
-                    Name + ".add");
+    H = HK.site_mix.emit(B, H, Name + ".mix");
+    H = B.CreateAdd(
+        H,
+        B.CreateMul(Salt, ConstantInt::get(I64, HK.site_salt_mul),
+                    Name + ".salt.mul"),
+        Name + ".add");
     Value *Folded = B.CreateXor(H, B.CreateLShr(H, ConstantInt::get(I64, 32)),
                                 Name + ".fold1");
     // Mirror siteHash()'s zero-guard exactly (see siteHash, the `H ? H : …`
     // tail): a site hash that folds to 0 must map to the same non-zero fallback
-    // at runtime as it does at pass time.  Without this, hashName() substitutes
-    // the fallback while the resolver's runtime hasher yields 0, so the symbol
-    // never matches, resolution returns null, and the redirected call jumps to
-    // address 0 — an unrecoverable SIGSEGV loop under the exception handler.
-    Value *Fallback =
-        B.CreateOr(B.CreateXor(Salt,
-                               ConstantInt::get(I64, 0xC2B2AE3D27D4EB4FULL),
-                               Name + ".z.x"),
-                   ConstantInt::get(I64, 1), Name + ".z");
+    // at runtime as it does at pass time.
+    Value *Fallback = B.CreateOr(
+        B.CreateXor(Salt, ConstantInt::get(I64, HK.site_fallback_xor),
+                    Name + ".z.x"),
+        ConstantInt::get(I64, 1), Name + ".z");
     return B.CreateSelect(
         B.CreateICmpEQ(Folded, ConstantInt::get(I64, 0), Name + ".isz"),
         Fallback, Folded, Name + ".nz");
@@ -219,7 +231,8 @@ std::uint64_t baseHashName(StringRef Name, const Module &M, unsigned Family) {
 
 std::uint64_t hashName(StringRef Name, const Module &M, unsigned Family,
                        std::uint64_t SiteSalt) {
-    return siteHash(baseHashName(Name, M, Family), SiteSalt);
+    const HashKey HK = hashKeyFor(M, Family);
+    return siteHash(baseHashName(Name, M, Family), SiteSalt, HK);
 }
 
 std::vector<std::uint64_t> darwinAliasHashes(StringRef Name, const Module &M,
@@ -479,7 +492,7 @@ Function *windowsPeHashName(Module &M, unsigned Family) {
     Acc->addIncoming(NextAcc, Next);
 
     IRBuilder<> RB(Ret);
-    RB.CreateRet(emitSiteHash(RB, Acc, SiteSalt, "morok.win.pe.hash.site"));
+    RB.CreateRet(emitSiteHash(RB, Acc, SiteSalt, HK, "morok.win.pe.hash.site"));
     return Fn;
 }
 
@@ -801,8 +814,9 @@ Value *runtimeHashName(IRBuilder<> &B, Module &M, Function *Fn, Value *Name) {
 Value *runtimeSiteHashName(IRBuilder<> &B, Module &M, Function *Fn, Value *Name,
                            unsigned Family, Value *SiteSalt,
                            const Twine &NamePrefix) {
+    const HashKey HK = hashKeyFor(M, Family);
     return emitSiteHash(B, runtimeBaseHashName(B, M, Fn, Name, Family),
-                        SiteSalt, NamePrefix);
+                        SiteSalt, HK, NamePrefix);
 }
 
 Function *elfModuleHashResolver(Module &M, unsigned Family) {
@@ -1740,7 +1754,7 @@ Function *machoTrieHashResolver(Module &M, unsigned Family) {
         "morok.fco.trie.runtime.addr");
     TAB.CreateStore(TAB.CreateIntToPtr(RuntimeAddr, Ptr), FoundSlot);
     Value *SiteHash = emitSiteHash(TAB, TAB.CreateLoad(I64, NodeHashSlot),
-                                   SiteSalt, "morok.fco.trie.hash.site");
+                                   SiteSalt, HK, "morok.fco.trie.hash.site");
     Value *HashMatch =
         TAB.CreateICmpEQ(SiteHash, Wanted, "morok.fco.trie.hash.match");
     TAB.CreateCondBr(TAB.CreateAnd(AddrOk, HashMatch), RetFound, AfterTerm);
@@ -2362,15 +2376,15 @@ void emitFault(IRBuilder<> &B) {
 }
 
 Value *pointerKey(IRBuilder<> &B, Module &M, ir::IRRandom &rng,
-                  std::uint64_t SiteKey, unsigned Variant, std::uint64_t Mul,
-                  std::uint64_t Mask) {
+                  std::uint64_t SiteKey, const ir::KeystreamRecipe &Recipe,
+                  std::uint64_t Mul, std::uint64_t Mask) {
     auto *I64 = Type::getInt64Ty(M.getContext());
     GlobalVariable *Seed = ir::cloakSeed(M, rng);
     LoadInst *SeedLoad =
         B.CreateLoad(I64, Seed, /*isVolatile=*/true, "morok.fco.ptr.seed");
     Value *K0 = B.CreateXor(SeedLoad, ConstantInt::get(I64, SiteKey),
                             "morok.fco.ptr.k0");
-    Value *K = ir::emitKeystream(B, Variant, K0, 0, Mul);
+    Value *K = ir::emitKeystream(B, Recipe, K0, 0, Mul);
     return B.CreateXor(K, ConstantInt::get(I64, Mask), "morok.fco.ptr.key");
 }
 
@@ -2461,7 +2475,7 @@ Value *emitCachedResolvedViaException(
     LLVMContext &Ctx = M.getContext();
     auto *I64 = Type::getInt64Ty(Ctx);
     auto *Ptr = PointerType::getUnqual(Ctx);
-    const unsigned Variant = rng.range(ir::kKeystreamVariants);
+    const ir::KeystreamRecipe Recipe = ir::randomKeystreamRecipe(rng);
     const std::uint64_t SiteKey = rng.next();
     const std::uint64_t Mul = rng.next() | 1ull;
     const std::uint64_t Mask = rng.next();
@@ -2543,7 +2557,7 @@ Value *emitCachedResolvedViaException(
         RB.SetInsertPoint(StoreBB);
     }
 
-    Value *MissKey = pointerKey(RB, M, rng, SiteKey, Variant, Mul, Mask);
+    Value *MissKey = pointerKey(RB, M, rng, SiteKey, Recipe, Mul, Mask);
     Value *NewEncoded = RB.CreateXor(RB.CreatePtrToInt(ResolvedForStore, I64),
                                      MissKey, "morok.fco.cache.encoded");
     StoreInst *CacheStore = RB.CreateStore(NewEncoded, Cache);
@@ -2554,7 +2568,7 @@ Value *emitCachedResolvedViaException(
     PHINode *Encoded = CB.CreatePHI(I64, 2, "morok.fco.cache.encoded.phi");
     Encoded->addIncoming(Cached, HitBB);
     Encoded->addIncoming(NewEncoded, StoreBB);
-    Value *HitKey = pointerKey(CB, M, rng, SiteKey, Variant, Mul, Mask);
+    Value *HitKey = pointerKey(CB, M, rng, SiteKey, Recipe, Mul, Mask);
     Value *Raw = CB.CreateXor(Encoded, HitKey, "morok.fco.cache.raw");
     return CB.CreateIntToPtr(Raw, Ptr, "morok.fco.cache.ptr");
 }
@@ -2574,7 +2588,7 @@ Value *emitCachedManualResolved(CallInst *CI, Module &M,
     LLVMContext &Ctx = M.getContext();
     auto *I64 = Type::getInt64Ty(Ctx);
     auto *Ptr = PointerType::getUnqual(Ctx);
-    const unsigned Variant = rng.range(ir::kKeystreamVariants);
+    const ir::KeystreamRecipe Recipe = ir::randomKeystreamRecipe(rng);
     const std::uint64_t SiteKey = rng.next();
     const std::uint64_t Mul = rng.next() | 1ull;
     const std::uint64_t Mask = rng.next();
@@ -2642,7 +2656,7 @@ Value *emitCachedManualResolved(CallInst *CI, Module &M,
         MB.SetInsertPoint(StoreBB);
     }
 
-    Value *MissKey = pointerKey(MB, M, rng, SiteKey, Variant, Mul, Mask);
+    Value *MissKey = pointerKey(MB, M, rng, SiteKey, Recipe, Mul, Mask);
     Value *NewEncoded = MB.CreateXor(MB.CreatePtrToInt(ResolvedForStore, I64),
                                      MissKey, "morok.fco.cache.encoded");
     StoreInst *CacheStore = MB.CreateStore(NewEncoded, Cache);
@@ -2653,7 +2667,7 @@ Value *emitCachedManualResolved(CallInst *CI, Module &M,
     PHINode *Encoded = CB.CreatePHI(I64, 2, "morok.fco.cache.encoded.phi");
     Encoded->addIncoming(Cached, HitBB);
     Encoded->addIncoming(NewEncoded, StoreBB);
-    Value *HitKey = pointerKey(CB, M, rng, SiteKey, Variant, Mul, Mask);
+    Value *HitKey = pointerKey(CB, M, rng, SiteKey, Recipe, Mul, Mask);
     Value *Raw = CB.CreateXor(Encoded, HitKey, "morok.fco.cache.raw");
     return CB.CreateIntToPtr(Raw, Ptr, "morok.fco.cache.ptr");
 }
@@ -2661,7 +2675,7 @@ Value *emitCachedManualResolved(CallInst *CI, Module &M,
 Value *encodeResolvedPointer(IRBuilder<> &B, Module &M, Value *Resolved,
                              ir::IRRandom &rng) {
     auto *I64 = Type::getInt64Ty(M.getContext());
-    const unsigned Variant = rng.range(ir::kKeystreamVariants);
+    const ir::KeystreamRecipe Recipe = ir::randomKeystreamRecipe(rng);
     const unsigned Mode = rng.range(3);
     const std::uint64_t SiteKey = rng.next();
     const std::uint64_t Mul = rng.next() | 1ull;
@@ -2670,7 +2684,7 @@ Value *encodeResolvedPointer(IRBuilder<> &B, Module &M, Value *Resolved,
     const std::uint64_t PtrMulInv = core::modInverse64(PtrMul);
 
     Value *Raw = B.CreatePtrToInt(Resolved, I64, "morok.fco.ptr.raw");
-    Value *EncKey = pointerKey(B, M, rng, SiteKey, Variant, Mul, Mask);
+    Value *EncKey = pointerKey(B, M, rng, SiteKey, Recipe, Mul, Mask);
     Value *Encoded = nullptr;
     switch (Mode) {
     case 1:
@@ -2694,7 +2708,7 @@ Value *encodeResolvedPointer(IRBuilder<> &B, Module &M, Value *Resolved,
     B.CreateStore(Encoded, Slot, /*isVolatile=*/true);
     LoadInst *EncodedLoad =
         B.CreateLoad(I64, Slot, /*isVolatile=*/true, "morok.fco.ptr.reload");
-    Value *DecKey = pointerKey(B, M, rng, SiteKey, Variant, Mul, Mask);
+    Value *DecKey = pointerKey(B, M, rng, SiteKey, Recipe, Mul, Mask);
     Value *DecodedInt = nullptr;
     switch (Mode) {
     case 1:
@@ -2760,11 +2774,20 @@ bool functionCallObfuscateModule(Module &M, const FcoParams &params,
     {
         HashKeySet keys;
         for (unsigned family = 0; family != kResolverFamilyCount; ++family) {
-            keys[family] = HashKey{kFnvOffset ^ rng.next(), rng.next() | 1ull};
+            HashKey hk;
+            hk.offset = kFnvOffset ^ rng.next();
+            hk.prime = rng.next() | 1ull;
+            hk.site_add = rng.next();
+            hk.site_odd_xor = rng.next();
+            hk.site_salt_mul = rng.next() | 1ull;
+            hk.site_fallback_xor = rng.next();
+            hk.site_rot = 5u + rng.range(55u);
+            hk.site_mix = ir::MixRecipe64::generate(rng);
             for (unsigned other = 0; other != family; ++other)
-                if (keys[family].offset == keys[other].offset ||
-                    keys[family].prime == keys[other].prime)
-                    keys[family].prime ^= (rng.next() | 1ull);
+                if (hk.offset == keys[other].offset ||
+                    hk.prime == keys[other].prime)
+                    hk.prime ^= (rng.next() | 1ull);
+            keys[family] = hk;
         }
         setHashKeys(M, keys);
     }

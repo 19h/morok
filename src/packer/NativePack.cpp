@@ -37,7 +37,6 @@ constexpr std::size_t kTagOff = 56;
 constexpr std::size_t kCookieOff = 72;
 constexpr std::size_t kKeyShareOff = 80;
 constexpr std::size_t kSaltOff = 112;
-constexpr std::uint64_t kCookieDomain = 0x9f4a7c15d3e26b81ULL;
 constexpr std::uint64_t kIsolation = 65536;
 
 constexpr std::uint32_t PT_LOAD = 1;
@@ -85,6 +84,7 @@ struct Secrets {
     std::array<std::uint8_t, 16> marker{};
     core::ChaCha20Nonce nonce{};
     std::array<std::uint8_t, 16> salt{};
+    core::ChaCha20Sigma sigma = core::kRfc8439Sigma;
 };
 
 NativePackResult failure(std::string Message) {
@@ -120,9 +120,27 @@ std::int64_t loadS64(const std::vector<std::uint8_t> &B, std::size_t O) {
     return static_cast<std::int64_t>(load64(B, O));
 }
 
+void store32(std::vector<std::uint8_t> &B, std::size_t O, std::uint32_t V) {
+    for (unsigned I = 0; I < 4; ++I)
+        B[O + I] = static_cast<std::uint8_t>(V >> (I * 8));
+}
+
 void store64(std::vector<std::uint8_t> &B, std::size_t O, std::uint64_t V) {
     for (unsigned I = 0; I < 8; ++I)
         B[O + I] = static_cast<std::uint8_t>(V >> (I * 8));
+}
+
+std::uint64_t cookieDomainForMeta(const std::vector<std::uint8_t> &B,
+                                  std::size_t MetaOff) {
+    const std::uint64_t M0 = load64(B, MetaOff);
+    const std::uint64_t M1 = load64(B, MetaOff + 8);
+    const std::uint64_t S0 = load64(B, MetaOff + kSaltOff);
+    const std::uint64_t S1 = load64(B, MetaOff + kSaltOff + 8);
+    return S1 ^ ((M0 ^ M1) * (S0 | 1ULL));
+}
+
+std::uint8_t rotl8(std::uint8_t V, unsigned R) {
+    return static_cast<std::uint8_t>((V << R) | (V >> (8u - R)));
 }
 
 std::optional<std::vector<std::uint8_t>> readFile(
@@ -519,11 +537,15 @@ std::optional<Secrets> readSecrets(const std::filesystem::path &Path,
         return std::nullopt;
     }
     std::string Line;
-    if (!std::getline(In, Line) || Line != "MOROK_NATIVE_PACK_KEY_V1") {
+    if (!std::getline(In, Line) ||
+        (Line != "MOROK_NATIVE_PACK_KEY_V1" &&
+         Line != "MOROK_NATIVE_PACK_KEY_V2")) {
         Error = "invalid native-pack key header";
         return std::nullopt;
     }
+    const bool IsV2 = (Line == "MOROK_NATIVE_PACK_KEY_V2");
     Secrets S;
+    std::array<std::uint8_t, 16> SigmaBytes{};
     unsigned Seen = 0;
     while (std::getline(In, Line)) {
         const std::size_t Eq = Line.find('=');
@@ -536,10 +558,19 @@ std::optional<Secrets> readSecrets(const std::filesystem::path &Path,
         else if (Name == "marker" && parseField(Value, S.marker)) Seen |= 4;
         else if (Name == "nonce" && parseField(Value, S.nonce)) Seen |= 8;
         else if (Name == "salt" && parseField(Value, S.salt)) Seen |= 16;
+        else if (Name == "sigma" && parseField(Value, SigmaBytes)) Seen |= 32;
     }
-    if (Seen != 31) {
+    if ((Seen & 31u) != 31u || (IsV2 && (Seen & 32u) == 0u)) {
         Error = "native-pack key file is incomplete";
         return std::nullopt;
+    }
+    if (Seen & 32u) {
+        for (std::size_t I = 0; I < 4; ++I) {
+            S.sigma[I] = static_cast<std::uint32_t>(SigmaBytes[I * 4]) |
+                         (static_cast<std::uint32_t>(SigmaBytes[I * 4 + 1]) << 8) |
+                         (static_cast<std::uint32_t>(SigmaBytes[I * 4 + 2]) << 16) |
+                         (static_cast<std::uint32_t>(SigmaBytes[I * 4 + 3]) << 24);
+        }
     }
     return S;
 }
@@ -589,13 +620,17 @@ std::optional<std::size_t> findFinalizedMeta(const std::vector<std::uint8_t> &B,
                                              std::string &Error) {
     std::optional<std::size_t> Found;
     for (std::size_t O = 0; O + kMetaSize <= B.size(); O += 8) {
-        if (load32(B, O + kVersionOff) != 1 ||
-            load32(B, O + kFlagsOff) != 1)
+        const std::uint32_t Version =
+            load32(B, O + kVersionOff) ^ load32(B, O + kSaltOff + 8);
+        const std::uint32_t Flags =
+            load32(B, O + kFlagsOff) ^ load32(B, O + kSaltOff + 12);
+        if (Version != 1 || Flags != 1)
             continue;
         const std::uint64_t Length = load64(B, O + kLengthOff);
         const std::uint64_t Cookie = load64(B, O + kCookieOff);
         const std::uint64_t Expected = load64(B, O + kTagOff) ^ Length ^
-                                       load64(B, O + kSaltOff) ^ kCookieDomain;
+                                       load64(B, O + kSaltOff) ^
+                                       cookieDomainForMeta(B, O);
         if (Length == 0 || (Length & (kIsolation - 1)) != 0 ||
             Cookie != Expected)
             continue;
@@ -636,13 +671,38 @@ NativePackResult prepareNativePack(const std::filesystem::path &Directory,
         Seed == 0 ? core::makeSeededEngine() : core::Xoshiro256pp::fromSeed(Seed);
     Secrets S;
     std::array<std::uint8_t, 32> ShareA{};
+    std::array<std::uint8_t, 32> ShareB{};
     fill(S.key, Engine);
     fill(ShareA, Engine);
+    fill(ShareB, Engine);
     fill(S.marker, Engine);
     fill(S.nonce, Engine);
     fill(S.salt, Engine);
-    for (std::size_t I = 0; I < S.share_b.size(); ++I)
-        S.share_b[I] = S.key[I] ^ ShareA[I];
+    std::array<std::uint8_t, 16> SigmaBytes{};
+    fill(SigmaBytes, Engine);
+    for (std::size_t I = 0; I < 4; ++I) {
+        std::uint32_t W =
+            static_cast<std::uint32_t>(SigmaBytes[I * 4]) |
+            (static_cast<std::uint32_t>(SigmaBytes[I * 4 + 1]) << 8) |
+            (static_cast<std::uint32_t>(SigmaBytes[I * 4 + 2]) << 16) |
+            (static_cast<std::uint32_t>(SigmaBytes[I * 4 + 3]) << 24);
+        if (W == 0 || W == core::kRfc8439Sigma[I]) {
+            W ^= 0x5A3C9617u;
+            SigmaBytes[I * 4] = static_cast<std::uint8_t>(W);
+            SigmaBytes[I * 4 + 1] = static_cast<std::uint8_t>(W >> 8);
+            SigmaBytes[I * 4 + 2] = static_cast<std::uint8_t>(W >> 16);
+            SigmaBytes[I * 4 + 3] = static_cast<std::uint8_t>(W >> 24);
+        }
+        S.sigma[I] = W;
+    }
+    const unsigned KeyRot = 1u + static_cast<unsigned>(Engine() % 7u);
+    const std::uint8_t KeyAdd = static_cast<std::uint8_t>(Engine());
+    for (std::size_t I = 0; I < S.share_b.size(); ++I) {
+        const std::uint8_t Shifted =
+            static_cast<std::uint8_t>(S.key[I] - KeyAdd);
+        S.share_b[I] = static_cast<std::uint8_t>(
+            rotl8(Shifted, KeyRot) ^ ShareA[I] ^ ShareB[I]);
+    }
 
     const auto Header = Directory / "morok_native_pack_config.h";
     std::ofstream H(Header, std::ios::trunc);
@@ -652,6 +712,19 @@ NativePackResult prepareNativePack(const std::filesystem::path &Directory,
       << "#define MOROK_NATIVE_PACK_CONFIG_H\n"
       << "#define MOROK_NPACK_MARKER_BYTES " << byteMacro(S.marker) << "\n"
       << "#define MOROK_NPACK_KEY_A_BYTES " << byteMacro(ShareA) << "\n"
+      << "#define MOROK_NPACK_KEY_B_BYTES " << byteMacro(ShareB) << "\n"
+      << "#define MOROK_NPACK_KEY_ROT " << KeyRot << "u\n"
+      << "#define MOROK_NPACK_KEY_ADD 0x" << std::hex << std::setfill('0')
+      << std::setw(2) << static_cast<unsigned>(KeyAdd) << "u\n"
+      << "#define MOROK_NPACK_CHACHA_SIGMA0 0x" << std::setw(8) << S.sigma[0]
+      << "u\n"
+      << "#define MOROK_NPACK_CHACHA_SIGMA1 0x" << std::setw(8) << S.sigma[1]
+      << "u\n"
+      << "#define MOROK_NPACK_CHACHA_SIGMA2 0x" << std::setw(8) << S.sigma[2]
+      << "u\n"
+      << "#define MOROK_NPACK_CHACHA_SIGMA3 0x" << std::setw(8) << S.sigma[3]
+      << "u\n"
+      << std::dec
       << "#define MOROK_NPACK_SALT_BYTES " << byteMacro(S.salt) << "\n"
       << "#endif\n";
     H.close();
@@ -662,12 +735,13 @@ NativePackResult prepareNativePack(const std::filesystem::path &Directory,
     std::ofstream K(KeyPath, std::ios::trunc);
     if (!K)
         return failure("cannot create " + KeyPath.string());
-    K << "MOROK_NATIVE_PACK_KEY_V1\n"
+    K << "MOROK_NATIVE_PACK_KEY_V2\n"
       << "key=" << hex(S.key) << "\n"
       << "share_b=" << hex(S.share_b) << "\n"
       << "marker=" << hex(S.marker) << "\n"
       << "nonce=" << hex(S.nonce) << "\n"
-      << "salt=" << hex(S.salt) << "\n";
+      << "salt=" << hex(S.salt) << "\n"
+      << "sigma=" << hex(SigmaBytes) << "\n";
     K.close();
     if (!K)
         return failure("cannot write " + KeyPath.string());
@@ -731,6 +805,8 @@ NativePackResult finalizeNativePack(const std::filesystem::path &Binary,
     if (auto RelocError = auditRelocations(Bytes, *Elf, Begin, Length))
         return failure(*RelocError);
 
+    store32(Bytes, M + kVersionOff, 1u ^ load32(Bytes, M + kSaltOff + 8));
+    store32(Bytes, M + kFlagsOff, 1u ^ load32(Bytes, M + kSaltOff + 12));
     std::copy(S.nonce.begin(), S.nonce.end(),
               Bytes.begin() + static_cast<std::ptrdiff_t>(M + kNonceOff));
     std::copy(S.share_b.begin(), S.share_b.end(),
@@ -743,11 +819,12 @@ NativePackResult finalizeNativePack(const std::filesystem::path &Binary,
         Bytes.data() + static_cast<std::size_t>(*FileOff),
         static_cast<std::size_t>(Length));
     const core::Poly1305Tag Tag =
-        core::chacha20Poly1305Encrypt(Protected, Aad, S.key, S.nonce);
+        core::chacha20Poly1305Encrypt(Protected, Aad, S.key, S.nonce, S.sigma);
     std::copy(Tag.begin(), Tag.end(),
               Bytes.begin() + static_cast<std::ptrdiff_t>(M + kTagOff));
     const std::uint64_t Cookie = load64(Bytes, M + kTagOff) ^ Length ^
-                                 load64(Bytes, M + kSaltOff) ^ kCookieDomain;
+                                 load64(Bytes, M + kSaltOff) ^
+                                 cookieDomainForMeta(Bytes, M);
     store64(Bytes, M + kCookieOff, Cookie);
     scrubNativeSectionNames(Bytes, *Elf, S.marker);
     if (!refreshBuildId(Bytes, *Elf, Error))

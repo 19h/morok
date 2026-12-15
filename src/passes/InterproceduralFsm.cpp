@@ -13,6 +13,8 @@
 
 #include "morok/passes/InterproceduralFsm.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
@@ -56,13 +58,42 @@ void addNoInlineAttrs(Function *F) {
 void buildHelperBody(Function *Self, Function *Other,
                      std::uint32_t outgoingStateMask,
                      std::uint32_t outgoingTokenMask,
+                     unsigned outgoingCodec,
                      std::uint32_t finishStateMask,
-                     std::uint32_t finishTokenMask) {
+                     std::uint32_t finishTokenMask,
+                     unsigned finishCodec,
+                     ir::IRRandom &rng) {
     if (!Self->empty())
         return;
 
+    Module &M = *Self->getParent();
     LLVMContext &Ctx = Self->getContext();
     auto *I32 = Type::getInt32Ty(Ctx);
+
+    auto encode32 = [&](IRBuilder<NoFolder> &B, Value *V, std::uint32_t Mask,
+                        unsigned Codec, const Twine &Name) -> Value * {
+        Value *C = ConstantInt::get(I32, Mask);
+        switch (Codec % 3u) {
+        case 0:
+            return B.CreateXor(V, C, Name);
+        case 1:
+            return B.CreateAdd(V, C, Name);
+        default:
+            return B.CreateSub(V, C, Name);
+        }
+    };
+    auto decode32 = [&](IRBuilder<NoFolder> &B, Value *V, std::uint32_t Mask,
+                        unsigned Codec, const Twine &Name) -> Value * {
+        Value *C = ConstantInt::get(I32, Mask);
+        switch (Codec % 3u) {
+        case 0:
+            return B.CreateXor(V, C, Name);
+        case 1:
+            return B.CreateSub(V, C, Name);
+        default:
+            return B.CreateAdd(V, C, Name);
+        }
+    };
 
     auto AI = Self->arg_begin();
     Value *Current = &*AI++;
@@ -91,15 +122,12 @@ void buildHelperBody(Function *Self, Function *Other,
     B.SetInsertPoint(Recurse);
     Value *NextPhase =
         B.CreateAdd(Phase, ConstantInt::get(I32, 1), "morok.ifsm.phase");
-    Value *MaskedCurrent =
-        B.CreateXor(Current, ConstantInt::get(I32, outgoingStateMask),
-                    "morok.ifsm.current.mask");
-    Value *MaskedState =
-        B.CreateXor(Proposed, ConstantInt::get(I32, outgoingStateMask),
-                    "morok.ifsm.state.mask");
-    Value *MaskedToken =
-        B.CreateXor(Token, ConstantInt::get(I32, outgoingTokenMask),
-                    "morok.ifsm.token.mask");
+    Value *MaskedCurrent = encode32(B, Current, outgoingStateMask,
+                                    outgoingCodec, "morok.ifsm.current.mask");
+    Value *MaskedState = encode32(B, Proposed, outgoingStateMask, outgoingCodec,
+                                  "morok.ifsm.state.mask");
+    Value *MaskedToken = encode32(B, Token, outgoingTokenMask, outgoingCodec,
+                                  "morok.ifsm.token.mask");
     CallInst *Call =
         B.CreateCall(Other->getFunctionType(), Other,
                      {MaskedCurrent, MaskedState, MaskedToken, Thread,
@@ -113,19 +141,17 @@ void buildHelperBody(Function *Self, Function *Other,
         B.CreateLoad(I32, Thread, "morok.ifsm.thread.load");
     Loaded->setVolatile(true);
     Loaded->setAlignment(Align(4));
-    Value *RealState =
-        B.CreateXor(Proposed, ConstantInt::get(I32, finishStateMask),
-                    "morok.ifsm.state.unmask");
-    Value *RealToken =
-        B.CreateXor(Token, ConstantInt::get(I32, finishTokenMask),
-                    "morok.ifsm.token.unmask");
-    Value *ThreadZero =
-        B.CreateXor(Loaded, Loaded, "morok.ifsm.thread.zero");
-    Value *TokenZero = B.CreateXor(RealToken, RealToken,
-                                   "morok.ifsm.token.zero");
+    Value *RealState = decode32(B, Proposed, finishStateMask, finishCodec,
+                                "morok.ifsm.state.unmask");
+    Value *RealToken = decode32(B, Token, finishTokenMask, finishCodec,
+                                "morok.ifsm.token.unmask");
+    Value *ThreadZero = ir::emitOpaqueZero(B, M, rng, I32, Loaded,
+                                           "morok.ifsm.oz.thread");
+    Value *TokenZero = ir::emitOpaqueZero(B, M, rng, I32, RealToken,
+                                          "morok.ifsm.oz.token");
     Value *Out =
         B.CreateXor(RealState, ThreadZero, "morok.ifsm.state.threaded");
-    Out = B.CreateXor(Out, TokenZero, "morok.ifsm.state.tokened");
+    Out = B.CreateAdd(Out, TokenZero, "morok.ifsm.state.tokened");
     B.CreateRet(Out);
 }
 
@@ -162,8 +188,12 @@ Runtime createRuntime(Module &M, ir::IRRandom &rng) {
     const std::uint32_t ABToken = freshOdd(rng);
     const std::uint32_t BAState = freshOdd(rng);
     const std::uint32_t BAToken = freshOdd(rng);
-    buildHelperBody(R.stepA, R.stepB, ABState, ABToken, BAState, BAToken);
-    buildHelperBody(R.stepB, R.stepA, BAState, BAToken, ABState, ABToken);
+    const unsigned ABCodec = rng.range(3);
+    const unsigned BACodec = rng.range(3);
+    buildHelperBody(R.stepA, R.stepB, ABState, ABToken, ABCodec, BAState,
+                    BAToken, BACodec, rng);
+    buildHelperBody(R.stepB, R.stepA, BAState, BAToken, BACodec, ABState,
+                    ABToken, ABCodec, rng);
     return R;
 }
 

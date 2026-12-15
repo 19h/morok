@@ -14,11 +14,14 @@
 
 #include "morok/passes/AliasOpaquePredicates.hpp"
 
+#include "morok/ir/PolyPrimitives.hpp"
+
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/NoFolder.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
@@ -80,13 +83,24 @@ Value *slotPtr(IRBuilder<NoFolder> &B, AllocaInst *Cell, unsigned Slot,
                                Name);
 }
 
-Value *aliasPtr(IRBuilder<NoFolder> &B, Value *Ptr, ir::IRRandom &rng,
-                const Twine &Name) {
+Value *aliasPtr(IRBuilder<NoFolder> &B, Module &M, Value *Ptr,
+                ir::IRRandom &rng, const Twine &Name) {
     auto *I64 = Type::getInt64Ty(B.getContext());
     Value *Raw = B.CreatePtrToInt(Ptr, I64, Name + ".raw");
-    Value *Key = ConstantInt::get(I64, rng.next() | 1ull);
-    Value *Masked = B.CreateXor(Raw, Key, Name + ".mask");
-    Value *Unmasked = B.CreateXor(Masked, Key, Name + ".unmask");
+    Value *Zero = ir::emitOpaqueZero(B, M, rng, I64, Raw, Name + ".oz");
+    const std::uint64_t K = rng.next() | 1ull;
+    Value *Unmasked = nullptr;
+    if (rng.range(2) == 0) {
+        Value *Masked = B.CreateXor(Raw, ConstantInt::get(I64, K),
+                                    Name + ".mask");
+        Unmasked = B.CreateXor(B.CreateAdd(Masked, Zero, Name + ".ent"),
+                               ConstantInt::get(I64, K), Name + ".unmask");
+    } else {
+        Value *Masked = B.CreateAdd(Raw, ConstantInt::get(I64, K),
+                                    Name + ".mask");
+        Unmasked = B.CreateSub(B.CreateXor(Masked, Zero, Name + ".ent"),
+                               ConstantInt::get(I64, K), Name + ".unmask");
+    }
     return B.CreateIntToPtr(Unmasked, Ptr->getType(), Name + ".alias");
 }
 
@@ -105,8 +119,8 @@ LoadInst *volatileLoad(IRBuilder<NoFolder> &B, Type *Ty, Value *Ptr,
     return LI;
 }
 
-Value *buildPredicate(IRBuilder<NoFolder> &B, AllocaInst *Cell,
-                      ir::IRRandom &rng) {
+ir::OpaquePredicate buildPredicate(IRBuilder<NoFolder> &B, Module &M,
+                                   AllocaInst *Cell, ir::IRRandom &rng) {
     auto *I64 = Type::getInt64Ty(B.getContext());
     Value *S0 = slotPtr(B, Cell, 0, "morok.aliasop.slot0");
     Value *S1 = slotPtr(B, Cell, 1, "morok.aliasop.slot1");
@@ -116,39 +130,70 @@ Value *buildPredicate(IRBuilder<NoFolder> &B, AllocaInst *Cell,
     Value *Salt = ConstantInt::get(I64, rng.next());
     Value *Base = B.CreateXor(CellBits, Salt, "morok.aliasop.base");
     Value *Key = ConstantInt::get(I64, rng.next() | 1ull);
-    Value *Encoded = B.CreateXor(Base, Key, "morok.aliasop.encoded");
+    const unsigned Codec = rng.range(3);
+    Value *Encoded = nullptr;
+    switch (Codec) {
+    case 0:
+        Encoded = B.CreateXor(Base, Key, "morok.aliasop.encoded");
+        break;
+    case 1:
+        Encoded = B.CreateAdd(Base, Key, "morok.aliasop.encoded");
+        break;
+    default:
+        Encoded = B.CreateSub(Base, Key, "morok.aliasop.encoded");
+        break;
+    }
 
-    volatileStore(B, Base, aliasPtr(B, S0, rng, "morok.aliasop.store0"));
-    volatileStore(B, Encoded, aliasPtr(B, S1, rng, "morok.aliasop.store1"));
-    volatileStore(B, Key, aliasPtr(B, S2, rng, "morok.aliasop.store2"));
+    volatileStore(B, Base, aliasPtr(B, M, S0, rng, "morok.aliasop.store0"));
+    volatileStore(B, Encoded, aliasPtr(B, M, S1, rng, "morok.aliasop.store1"));
+    volatileStore(B, Key, aliasPtr(B, M, S2, rng, "morok.aliasop.store2"));
 
-    Value *A = volatileLoad(B, I64, aliasPtr(B, S0, rng, "morok.aliasop.load0"),
-                            "morok.aliasop.a");
-    Value *Bv = volatileLoad(
-        B, I64, aliasPtr(B, S1, rng, "morok.aliasop.load1"), "morok.aliasop.b");
-    Value *K = volatileLoad(B, I64, aliasPtr(B, S2, rng, "morok.aliasop.load2"),
-                            "morok.aliasop.k");
-    Value *Decoded = B.CreateXor(A, K, "morok.aliasop.decoded");
-    return B.CreateICmpEQ(Decoded, Bv, "morok.aliasop.pred");
+    Value *A =
+        volatileLoad(B, I64, aliasPtr(B, M, S0, rng, "morok.aliasop.load0"),
+                     "morok.aliasop.a");
+    Value *Bv =
+        volatileLoad(B, I64, aliasPtr(B, M, S1, rng, "morok.aliasop.load1"),
+                     "morok.aliasop.b");
+    Value *K =
+        volatileLoad(B, I64, aliasPtr(B, M, S2, rng, "morok.aliasop.load2"),
+                     "morok.aliasop.k");
+    Value *Decoded = nullptr;
+    switch (Codec) {
+    case 0:
+        Decoded = B.CreateXor(A, K, "morok.aliasop.decoded");
+        break;
+    case 1:
+        Decoded = B.CreateAdd(A, K, "morok.aliasop.decoded");
+        break;
+    default:
+        Decoded = B.CreateSub(A, K, "morok.aliasop.decoded");
+        break;
+    }
+    const bool Flip = rng.chance(50);
+    Value *Cond = Flip ? B.CreateICmpNE(Decoded, Bv, "morok.aliasop.pred")
+                       : B.CreateICmpEQ(Decoded, Bv, "morok.aliasop.pred");
+    return ir::OpaquePredicate{Cond, !Flip};
 }
 
 void buildJunkBlock(BasicBlock *Junk, BasicBlock *Body, AllocaInst *Cell,
                     ir::IRRandom &rng) {
     LLVMContext &Ctx = Junk->getContext();
+    Module &M = *Junk->getModule();
     IRBuilder<NoFolder> B(Junk);
     auto *I64 = Type::getInt64Ty(Ctx);
     Value *S1 = slotPtr(B, Cell, 1, "morok.aliasop.junk.slot1");
     Value *S2 = slotPtr(B, Cell, 2, "morok.aliasop.junk.slot2");
     Value *A =
-        volatileLoad(B, I64, aliasPtr(B, S1, rng, "morok.aliasop.junk.load1"),
+        volatileLoad(B, I64, aliasPtr(B, M, S1, rng, "morok.aliasop.junk.load1"),
                      "morok.aliasop.junk.a");
     Value *K =
-        volatileLoad(B, I64, aliasPtr(B, S2, rng, "morok.aliasop.junk.load2"),
+        volatileLoad(B, I64, aliasPtr(B, M, S2, rng, "morok.aliasop.junk.load2"),
                      "morok.aliasop.junk.k");
     Value *Noise = B.CreateAdd(A, K, "morok.aliasop.junk.noise");
     Noise = B.CreateXor(Noise, ConstantInt::get(I64, rng.next()),
                         "morok.aliasop.junk.mix");
-    volatileStore(B, Noise, aliasPtr(B, S1, rng, "morok.aliasop.junk.store"));
+    volatileStore(B, Noise,
+                  aliasPtr(B, M, S1, rng, "morok.aliasop.junk.store"));
     B.CreateBr(Body);
 }
 
@@ -195,13 +240,17 @@ bool aliasOpaquePredicatesFunction(Function &F, const AliasOpParams &params,
             BasicBlock *Body = SplitBlock(Head, SplitPt);
             Instruction *HeadTerm = Head->getTerminator();
             IRBuilder<NoFolder> B(HeadTerm);
-            Value *Pred = buildPredicate(B, Cell, rng);
+            ir::OpaquePredicate Pred =
+                buildPredicate(B, *F.getParent(), Cell, rng);
 
             BasicBlock *Junk =
                 BasicBlock::Create(F.getContext(), kJunkPrefix, &F, Body);
             buildJunkBlock(Junk, Body, Cell, rng);
 
-            B.CreateCondBr(Pred, Body, Junk);
+            if (Pred.realOnTrue)
+                B.CreateCondBr(Pred.cond, Body, Junk);
+            else
+                B.CreateCondBr(Pred.cond, Junk, Body);
             HeadTerm->eraseFromParent();
             changed = true;
             ++transformed;
