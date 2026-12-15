@@ -676,6 +676,14 @@ Value *emitDirtyKey(Builder &B, Module &M, ir::IRRandom &Rng) {
 
     Value *Mixed = B.CreateXor(DAnti, rotl64(B, DEnv, RotAmt));
     Mixed = B.CreateXor(Mixed, TracerMix.emit(B, DTracer, "mirage.tmix"));
+    if (GlobalVariable *HookGV = findChannel(M, kAntiHookChannel)) {
+        Value *DHook =
+            emitDelta(B, HookGV, initialValue(HookGV), "mirage.d.antihook");
+        AnyDirty = B.CreateOr(
+            AnyDirty, B.CreateICmpNE(DHook, ConstantInt::get(I64, 0)));
+        const ir::MixRecipe64 HookMix = ir::MixRecipe64::generate(Rng);
+        Mixed = B.CreateXor(Mixed, HookMix.emit(B, DHook, "mirage.hmix"));
+    }
     // Guarantee the seed is nonzero whenever any channel is dirty, so a rare
     // XOR cancellation can never launder a dirty state back to "clean".
     Value *Seed = B.CreateSelect(

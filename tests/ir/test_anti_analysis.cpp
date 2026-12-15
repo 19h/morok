@@ -249,3 +249,61 @@ TEST_CASE("trapOracleModule is a no-op on an unsupported target") {
     CHECK(after == before);
     CHECK_FALSE(verifyModule(*M));
 }
+
+TEST_CASE("memfd re-exec guards against dirty runtime seals and qemu-user escape") {
+    LLVMContext ctx;
+    auto M = parse(ctx, kLinuxModule);
+
+    auto rng = makeRng(0xA400D);
+    // Pre-create anti_hook and tracer channels as Scheduler does before
+    // antiDebuggingModule, so the memfd guard observes all channels.
+    morok::passes::runtime_seal::getChannel(
+        *M, morok::passes::runtime_seal::kAntiHookChannel, rng);
+    morok::passes::runtime_seal::getChannel(
+        *M, morok::passes::runtime_seal::kTracerChannel, rng);
+    CHECK(morok::passes::antiHookingModule(*M, rng));
+    CHECK(morok::passes::antiDebuggingModule(*M, rng));
+
+    Function *Memfd = M->getFunction("morok.antidbg.memfd");
+    REQUIRE(Memfd != nullptr);
+    CHECK(countNamedInstructions(*Memfd, "morok.antidbg.memfd.seal.anti_debug.dirty") >= 1u);
+    CHECK(countNamedInstructions(*Memfd, "morok.antidbg.memfd.seal.anti_hook.dirty") >= 1u);
+    CHECK(countNamedInstructions(*Memfd, "morok.antidbg.memfd.seal.tracer.dirty") >= 1u);
+    CHECK(countNamedInstructions(*Memfd, "morok.antidbg.memfd.poison.dirty") >= 1u);
+    CHECK(countNamedInstructions(*Memfd, "morok.antidbg.memfd.tcg.match") >= 1u);
+    CHECK(countNamedInstructions(*Memfd, "morok.antidbg.memfd.seccomp.enosys") >= 1u);
+    CHECK(countNamedInstructions(*Memfd, "morok.antidbg.memfd.emu.user") >= 1u);
+    CHECK(countNamedInstructions(*Memfd, "morok.antidbg.memfd.skip") >= 1u);
+    CHECK_FALSE(hasReadableByteString(*M, "qemu-"));
+    CHECK_FALSE(hasReadableByteString(*M, "TCGTCGTCGTCG"));
+    CHECK_FALSE(verifyModule(*M));
+}
+
+TEST_CASE("antiHookingModule detects qemu-user and enforces corroborated gate on Linux") {
+    LLVMContext ctx;
+    auto M = parse(ctx, kLinuxModule);
+
+    auto rng = makeRng(0xA400E);
+    CHECK(morok::passes::antiHookingModule(*M, rng));
+
+    Function *Ctor = M->getFunction("morok.antihook");
+    Function *Emu = M->getFunction("morok.antihook.emu.x86");
+    Function *Dbi = M->getFunction("morok.antihook.dbi.linux");
+    REQUIRE(Ctor != nullptr);
+    REQUIRE(Emu != nullptr);
+    REQUIRE(Dbi != nullptr);
+
+    // Emulation divergence checks QEMU TCG CPUID signature directly.
+    CHECK(countNamedInstructions(*Emu, "morok.antihook.emu.tcg.match") >= 1u);
+    // DBI probe checks current thread comm (PR_GET_NAME) for "qemu-" prefix
+    // without embedding a plaintext marker.
+    CHECK(countNamedInstructions(*Dbi, "morok.antihook.dbi.thread.qemu") >= 1u);
+    CHECK_FALSE(hasReadableByteString(*M, "qemu-"));
+    // Corroborated gate confirmation triggers aggressive Tier-7 response and
+    // poisons morok.antianalysis.poison even on static binaries (where dlsym
+    // MSHookFunction is skipped).
+    CHECK(countNamedInstructions(*Ctor, "morok.gate.response.trigger") >= 1u);
+    CHECK(countNamedInstructions(*Ctor, "morok.gate.response.aggressive") >= 1u);
+    CHECK(M->getGlobalVariable("morok.antianalysis.poison", /*AllowInternal=*/true) != nullptr);
+    CHECK_FALSE(verifyModule(*M));
+}

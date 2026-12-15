@@ -319,3 +319,20 @@ TEST_CASE("sealedBlobModule is deterministic for a fixed seed") {
     CHECK_FALSE(verifyModule(*Ma));
     CHECK_FALSE(verifyModule(*Mb));
 }
+
+TEST_CASE("sealedBlobModule folds anti_hook and tracer seal channels") {
+    LLVMContext ctx;
+    auto M = parse(ctx, kSealedLoad);
+
+    auto rng = makeRng(0xD00E);
+    morok::passes::runtime_seal::getChannel(
+        *M, morok::passes::runtime_seal::kAntiHookChannel, rng);
+    morok::passes::runtime_seal::getChannel(
+        *M, morok::passes::runtime_seal::kTracerChannel, rng);
+
+    morok::passes::SealedBlobParams p;
+    CHECK(morok::passes::sealedBlobModule(*M, p, rng));
+    CHECK(countNamedInstructions(*M, "morok.sealed.antihook.key") >= 1u);
+    CHECK(countNamedInstructions(*M, "morok.sealed.tracer.key") >= 1u);
+    CHECK_FALSE(verifyModule(*M));
+}

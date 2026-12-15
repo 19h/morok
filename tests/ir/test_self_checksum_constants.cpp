@@ -309,3 +309,27 @@ TEST_CASE("bindLeafHelpersToSeal is a no-op without a seal channel") {
     CHECK(countNamedInstructions(*M, "morok.helper.bound") == std::size_t{0});
     CHECK_FALSE(verifyModule(*M));
 }
+
+TEST_CASE("selfChecksumConstants folds anti_hook channel into diff and leaf helpers") {
+    LLVMContext ctx;
+    auto M = parse(ctx, kHelperModule);
+    Function *Main = M->getFunction("main");
+    Function *Helper = M->getFunction("helper");
+    REQUIRE(Main != nullptr);
+    REQUIRE(Helper != nullptr);
+
+    auto rng = makeRng(0x5C0D);
+    morok::passes::runtime_seal::getChannel(
+        *M, morok::passes::runtime_seal::kAntiHookChannel, rng);
+    morok::passes::runtime_seal::getChannel(
+        *M, morok::passes::runtime_seal::kTracerChannel, rng);
+
+    morok::passes::SelfChecksumParams p;
+    CHECK(morok::passes::selfChecksumConstantsFunction(*Main, p, rng));
+    CHECK(countNamedInstructions(*M, "morok.sc.antihook.diff") >= 1u);
+
+    CHECK(morok::passes::bindLeafHelpersToSeal(*M, rng));
+    CHECK(countNamedInstructions(*Helper, "morok.helper.antihook") >= 1u);
+    CHECK(countNamedInstructions(*Helper, "morok.helper.tracer") >= 1u);
+    CHECK_FALSE(verifyModule(*M));
+}

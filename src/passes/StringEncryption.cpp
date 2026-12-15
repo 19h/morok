@@ -1262,6 +1262,10 @@ bool bindStringSeedToSeal(Module &M, ir::IRRandom &rng) {
     };
     BindChannel(runtime_seal::kAntiDebugChannel, "morok.str.seed.seal",
                 "morok.str.seed.sealed");
+    BindChannel(runtime_seal::kAntiHookChannel, "morok.str.seed.antihook",
+                "morok.str.seed.antihook.bound");
+    BindChannel(runtime_seal::kTracerChannel, "morok.str.seed.tracer",
+                "morok.str.seed.tracer.bound");
     BindChannel(runtime_seal::kEnvBindingChannel, "morok.str.seed.env",
                 "morok.str.seed.env.bound");
     return changed;

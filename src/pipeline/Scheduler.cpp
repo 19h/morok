@@ -50,6 +50,7 @@
 #include "morok/passes/PhiTangling.hpp"
 #include "morok/passes/PointerLaundering.hpp"
 #include "morok/passes/ReturnlessDispatch.hpp"
+#include "morok/passes/RuntimeSeal.hpp"
 #include "morok/passes/SealedBlob.hpp"
 #include "morok/passes/SelfChecksumConstants.hpp"
 #include "morok/passes/ShamirShare.hpp"
@@ -664,6 +665,13 @@ PreservedAnalyses MorokPass::run(Module &M, ModuleAnalysisManager &) {
             config_.passes.tracer_attestation.virtualize_helpers.value_or(true);
         changed |= passes::tracerAttestationModule(M, p, rng);
     }
+
+    // Seed the anti-hook runtime seal channel before SealedBlob and the first
+    // user VM wave so both bind to morok.seal.root.anti_hook even though
+    // antiHookingModule emits its constructor right after VM lifting.
+    if (config_.passes.anti_hook.enabled.value_or(false))
+        passes::runtime_seal::getChannel(
+            M, passes::runtime_seal::kAntiHookChannel, rng);
 
     if (InitialModuleGrowthOk &&
         config_.passes.sealed_blob.enabled.value_or(false)) {

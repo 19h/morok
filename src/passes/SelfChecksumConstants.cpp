@@ -77,15 +77,18 @@ struct Runtime {
     GlobalVariable *code_size = nullptr;
     GlobalVariable *heartbeat_crypto = nullptr;
     GlobalVariable *runtime_seal = nullptr;
+    GlobalVariable *anti_hook_seal = nullptr;
     GlobalVariable *external_proof_seal = nullptr;
     GlobalVariable *tracer_seal = nullptr;
     GlobalVariable *anti_analysis_poison = nullptr;
     std::uint64_t runtime_seal_s0 = 0;
+    std::uint64_t anti_hook_s0 = 0;
     std::uint64_t external_proof_s0 = 0;
     std::uint64_t tracer_s0 = 0;
     std::uint64_t expected_hash = 0;
     std::uint64_t seed = 0;
     std::uint64_t seal_salt = 0;
+    std::uint64_t anti_hook_salt = 0;
     std::uint64_t proof_salt = 0;
     std::uint64_t tracer_salt = 0;
     std::uint64_t cache_salt = 0;
@@ -409,6 +412,8 @@ Function *createDiffFunction(Module &M, StringRef Suffix, const Runtime &R,
     GlobalVariable *HeartbeatCrypto = R.heartbeat_crypto;
     GlobalVariable *AntidbgSeal = R.runtime_seal;
     const std::uint64_t AntidbgSealS0 = R.runtime_seal_s0;
+    GlobalVariable *AntiHookSeal = R.anti_hook_seal;
+    const std::uint64_t AntiHookS0 = R.anti_hook_s0;
     GlobalVariable *ExternalProofSeal = R.external_proof_seal;
     const std::uint64_t ExternalProofS0 = R.external_proof_s0;
     GlobalVariable *TracerSeal = R.tracer_seal;
@@ -486,6 +491,13 @@ Function *createDiffFunction(Module &M, StringRef Suffix, const Runtime &R,
             XB, SealDelta, Seed ^ R.seal_salt, "morok.sc.runtime_seal.kdf");
         Diff = XB.CreateXor(Diff, SealKey, "morok.sc.runtime_seal.diff");
     }
+    if (AntiHookSeal) {
+        Value *HookDelta = runtime_seal::emitDelta(
+            XB, AntiHookSeal, AntiHookS0, "morok.sc.antihook");
+        Value *HookKey = runtime_seal::emitKdf64(
+            XB, HookDelta, Seed ^ R.anti_hook_salt, "morok.sc.antihook.kdf");
+        Diff = XB.CreateXor(Diff, HookKey, "morok.sc.antihook.diff");
+    }
     if (ExternalProofSeal) {
         Value *ProofDelta = runtime_seal::emitDelta(
             XB, ExternalProofSeal, ExternalProofS0, "morok.sc.external_proof");
@@ -522,6 +534,7 @@ Runtime createRuntime(Function &F, const SelfChecksumParams &Params,
     Runtime R;
     R.hash_recipe = ir::HashStepRecipe64::generate(Rng);
     R.seal_salt = Rng.next();
+    R.anti_hook_salt = Rng.next();
     R.proof_salt = Rng.next();
     R.tracer_salt = Rng.next();
     R.cache_salt = Rng.next();
@@ -537,6 +550,9 @@ Runtime createRuntime(Function &F, const SelfChecksumParams &Params,
     R.runtime_seal =
         runtime_seal::getChannel(M, runtime_seal::kAntiDebugChannel, Rng);
     R.runtime_seal_s0 = runtime_seal::initialValue(R.runtime_seal);
+    R.anti_hook_seal =
+        runtime_seal::findChannel(M, runtime_seal::kAntiHookChannel);
+    R.anti_hook_s0 = runtime_seal::initialValue(R.anti_hook_seal);
     R.external_proof_seal =
         runtime_seal::findChannel(M, runtime_seal::kExternalProofChannel);
     R.external_proof_s0 = runtime_seal::initialValue(R.external_proof_seal);
@@ -634,6 +650,13 @@ Value *emitStaticCacheKey(Builder &B, Runtime &R, std::uint64_t Seed,
             Twine(Prefix) + ".runtime_seal");
         Key = mixCacheKey(B, Key, Delta, Seed ^ R.seal_salt,
                           Twine(Prefix) + ".runtime_seal.mix");
+    }
+    if (R.anti_hook_seal) {
+        Value *Delta = runtime_seal::emitDelta(
+            B, R.anti_hook_seal, R.anti_hook_s0,
+            Twine(Prefix) + ".antihook");
+        Key = mixCacheKey(B, Key, Delta, Seed ^ R.anti_hook_salt,
+                          Twine(Prefix) + ".antihook.mix");
     }
     if (R.external_proof_seal) {
         Value *Delta = runtime_seal::emitDelta(
@@ -990,11 +1013,22 @@ bool selfChecksumConstantsFunction(Function &F,
 }
 
 bool bindLeafHelpersToSeal(Module &M, ir::IRRandom &Rng) {
-    GlobalVariable *Seal =
-        runtime_seal::findChannel(M, runtime_seal::kAntiDebugChannel);
-    if (!Seal || !Seal->hasInitializer())
+    struct BoundChannel {
+        GlobalVariable *seal = nullptr;
+        std::uint64_t s0 = 0;
+        StringRef prefix;
+    };
+    SmallVector<BoundChannel, 3> Channels;
+    auto addChannel = [&](StringRef Name, StringRef Prefix) {
+        GlobalVariable *Seal = runtime_seal::findChannel(M, Name);
+        if (Seal && Seal->hasInitializer())
+            Channels.push_back({Seal, runtime_seal::initialValue(Seal), Prefix});
+    };
+    addChannel(runtime_seal::kAntiDebugChannel, "morok.helper.seal");
+    addChannel(runtime_seal::kAntiHookChannel, "morok.helper.antihook");
+    addChannel(runtime_seal::kTracerChannel, "morok.helper.tracer");
+    if (Channels.empty())
         return false;
-    const std::uint64_t S0 = runtime_seal::initialValue(Seal);
 
     // A function is already seal-bound if its body calls a self-checksum diff
     // function (poisonReturns folds the seal-dependent diff into its returns) —
@@ -1043,13 +1077,16 @@ bool bindLeafHelpersToSeal(Module &M, ir::IRRandom &Rng) {
             if (ir::isMustTailReturn(*RI))
                 continue;
             IRBuilder<> B(RI);
-            Value *RV = RI->getReturnValue();
-            Value *Delta =
-                runtime_seal::emitDelta(B, Seal, S0, "morok.helper.seal");
-            Value *Key = runtime_seal::emitKdf64(
-                B, Delta, Rng.next(), "morok.helper.seal.kdf");
-            Value *KeyT = B.CreateZExtOrTrunc(Key, RV->getType());
-            RI->setOperand(0, B.CreateXor(RV, KeyT, "morok.helper.bound"));
+            Value *Cur = RI->getReturnValue();
+            for (const BoundChannel &Ch : Channels) {
+                Value *Delta =
+                    runtime_seal::emitDelta(B, Ch.seal, Ch.s0, Ch.prefix);
+                Value *Key = runtime_seal::emitKdf64(
+                    B, Delta, Rng.next(), Twine(Ch.prefix) + ".kdf");
+                Value *KeyT = B.CreateZExtOrTrunc(Key, Cur->getType());
+                Cur = B.CreateXor(Cur, KeyT, "morok.helper.bound");
+            }
+            RI->setOperand(0, Cur);
             Changed = true;
         }
     }

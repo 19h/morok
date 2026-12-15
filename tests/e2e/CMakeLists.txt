@@ -548,6 +548,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
       "$<TARGET_FILE:morok_plugin>;${_dr_sentinel_fallback_driver};${_dr_sentinel_fallback_config};${_dr_sentinel_fallback_workload}"
     SKIP_RETURN_CODE 77
     TIMEOUT 120)
+
+  set(_qemu_user_reject_driver
+      "${CMAKE_CURRENT_SOURCE_DIR}/qemu_user_reject.sh")
+  add_test(NAME "e2e/qemu_user_reject"
+    COMMAND bash "${_qemu_user_reject_driver}"
+            "${CMAKE_C_COMPILER}"
+            "$<TARGET_FILE:morok_plugin>"
+            "${_sysroot}"
+            "${_workload}"
+            4951)
+  set_tests_properties("e2e/qemu_user_reject" PROPERTIES
+    LABELS "e2e;security;adversarial;linux"
+    REQUIRED_FILES
+      "$<TARGET_FILE:morok_plugin>;${_qemu_user_reject_driver};${_workload}"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120)
 else()
   message(STATUS "Linux x86_64 security e2e tests skipped on this host.")
 endif()

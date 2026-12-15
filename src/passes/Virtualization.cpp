@@ -195,7 +195,7 @@ struct Encoding {
     ir::MixRecipe64 poison_mix{};
     std::uint64_t poison_salt = 0;
     std::uint64_t mul_blind = 1;
-    std::array<std::uint64_t, 4> seal_domains{};
+    std::array<std::uint64_t, 5> seal_domains{};
     // Physical byte locations of the semantic {opcode,dst,lhs,rhs} fields,
     // eight little-endian immediate bytes, and four record-guard bytes, all
     // permuted across the full [0..stride) instruction record per function.
@@ -1829,6 +1829,9 @@ Value *emitStreamKey(Builder &B, Value *Offset, const Encoding &Enc) {
     foldSealChannel(runtime_seal::kTracerChannel, Enc.seal_domains[3],
                     "morok.vm.tracer.seal", "morok.vm.tracer.seal.kdf",
                     "morok.vm.tracer.seal.fold", "morok.vm.key.tracer");
+    foldSealChannel(runtime_seal::kAntiHookChannel, Enc.seal_domains[4],
+                    "morok.vm.antihook.seal", "morok.vm.antihook.seal.kdf",
+                    "morok.vm.antihook.seal.fold", "morok.vm.key.anti_hook");
     X = Enc.stream_mix.emit(B, X, "morok.vm.key.mix");
     Value *K = B.CreateTrunc(X, I8, "morok.vm.key.trunc");
     return B.CreateXor(K, ConstantInt::get(I8, Enc.xork), "morok.vm.key");

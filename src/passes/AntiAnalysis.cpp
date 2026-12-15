@@ -1827,6 +1827,33 @@ ReadFileIR emitReadPathValue(IRBuilder<> &B, Module &M, Function *Fn,
     return out;
 }
 
+Value *emitCpuid(IRBuilder<> &B, Module &M, Value *Leaf, Value *Subleaf);
+Value *cpuidReg(IRBuilder<> &B, Value *Cpuid, unsigned Index,
+                const Twine &Name);
+
+Value *emitTcgHypervisorMatch(IRBuilder<> &B, Module &M, const Twine &Prefix) {
+    LLVMContext &ctx = M.getContext();
+    auto *i32 = Type::getInt32Ty(ctx);
+    Value *leaf1 =
+        emitCpuid(B, M, ConstantInt::get(i32, 1), ConstantInt::get(i32, 0));
+    Value *ecx1 = cpuidReg(B, leaf1, 2, Prefix + ".cpuid.ecx1");
+    Value *hypervisor = B.CreateICmpNE(
+        B.CreateAnd(ecx1, ConstantInt::get(i32, 1u << 31),
+                    Prefix + ".hv.bit"),
+        ConstantInt::get(i32, 0), Prefix + ".hv");
+    Value *hvLeaf = emitCpuid(B, M, ConstantInt::get(i32, 0x40000000u),
+                              ConstantInt::get(i32, 0));
+    Value *hvEbx = cpuidReg(B, hvLeaf, 1, Prefix + ".hv.ebx");
+    Value *hvEcx = cpuidReg(B, hvLeaf, 2, Prefix + ".hv.ecx");
+    Value *hvEdx = cpuidReg(B, hvLeaf, 3, Prefix + ".hv.edx");
+    Value *sigMatch = B.CreateAnd(
+        B.CreateAnd(B.CreateICmpEQ(hvEbx, ConstantInt::get(i32, 0x54474354u)),
+                    B.CreateICmpEQ(hvEcx, ConstantInt::get(i32, 0x43544743u))),
+        B.CreateICmpEQ(hvEdx, ConstantInt::get(i32, 0x47435447u)),
+        Prefix + ".sig");
+    return B.CreateAnd(hypervisor, sigMatch, Prefix + ".match");
+}
+
 void emitLinuxMemfdReexecCtor(Module &M, ir::IRRandom &rng, const Triple &TT) {
     // #260: every syscall number below (read=0, write=1, close=3, execve=59,
     // openat=257, dup3=292, memfd_create=319, execveat=322, ...) is the x86_64
@@ -1847,6 +1874,7 @@ void emitLinuxMemfdReexecCtor(Module &M, ir::IRRandom &rng, const Triple &TT) {
     constexpr std::uint32_t kReadlink = 89;
     constexpr std::uint32_t kOpenAt = 257;
     constexpr std::uint32_t kDup3 = 292;
+    constexpr std::uint32_t kSeccomp = 317;
     constexpr std::uint32_t kMemfdCreate = 319;
     constexpr std::uint32_t kExecveat = 322;
     constexpr std::int64_t kAtFdcwd = -100;
@@ -1855,10 +1883,15 @@ void emitLinuxMemfdReexecCtor(Module &M, ir::IRRandom &rng, const Triple &TT) {
     constexpr std::uint64_t kMfdCloexec = 0x1;
     constexpr std::uint64_t kBufBytes = 4096;
     constexpr std::uint64_t kFallbackFd = 200;
+    constexpr std::uint64_t kSeccompGetActionAvail = 2;
+    constexpr std::uint32_t kSeccompRetTrap = 0x00030000u;
+    constexpr std::int64_t kNegEnosys = -38;
 
     LLVMContext &ctx = M.getContext();
     auto *i1 = Type::getInt1Ty(ctx);
     auto *i8 = Type::getInt8Ty(ctx);
+    auto *i32 = Type::getInt32Ty(ctx);
+    auto *i64 = Type::getInt64Ty(ctx);
     auto *ip = intPtrTy(M);
 
     Function *fn = makeLinuxArgCtorShell(M, "morok.antidbg.memfd");
@@ -1869,6 +1902,7 @@ void emitLinuxMemfdReexecCtor(Module &M, ir::IRRandom &rng, const Triple &TT) {
     envp->setName("envp");
 
     auto *entry = &fn->getEntryBlock();
+    auto *readlinkBB = BasicBlock::Create(ctx, "readlink", fn);
     auto *prefixInitBB = BasicBlock::Create(ctx, "prefix.init", fn);
     auto *prefixBodyBB = BasicBlock::Create(ctx, "prefix.body", fn);
     auto *openBB = BasicBlock::Create(ctx, "open", fn);
@@ -1896,6 +1930,9 @@ void emitLinuxMemfdReexecCtor(Module &M, ir::IRRandom &rng, const Triple &TT) {
         B.CreateAlloca(emptyTy, nullptr, "morok.antidbg.memfd.empty");
     AllocaInst *fallbackArgv = B.CreateAlloca(
         fallbackArgvTy, nullptr, "morok.antidbg.memfd.argv.fallback");
+    AllocaInst *seccompAction =
+        B.CreateAlloca(i32, nullptr, "morok.antidbg.memfd.seccomp.action");
+    seccompAction->setAlignment(Align(4));
     Value *pathBuf = B.CreateInBoundsGEP(
         pathTy, path, {ConstantInt::get(ip, 0), ConstantInt::get(ip, 0)},
         "morok.antidbg.memfd.path.buf");
@@ -1918,16 +1955,80 @@ void emitLinuxMemfdReexecCtor(Module &M, ir::IRRandom &rng, const Triple &TT) {
     B.CreateStore(ConstantPointerNull::get(PointerType::getUnqual(ctx)),
                   fallbackArgv1);
 
-    Value *selfPath = ir::emitCloakedSymbol(B, M, "/proc/self/exe", rng);
+    // Refuse memfd execveat if any pre-exec runtime seal/poison is already
+    // dirty or if we are running under a user-mode software emulator (QEMU
+    // TCG / -ENOSYS seccomp). On a same-arch host, qemu-user forwards
+    // execveat(AT_EMPTY_PATH) to the host kernel, which would replace the
+    // emulated process with a clean native restart and wipe dirty seals.
+    Value *sealDirty = ConstantInt::getFalse(ctx);
+    for (StringRef ch : {runtime_seal::kAntiDebugChannel,
+                         runtime_seal::kAntiHookChannel,
+                         runtime_seal::kTracerChannel,
+                         runtime_seal::kEnvBindingChannel,
+                         runtime_seal::kExternalProofChannel}) {
+        if (GlobalVariable *seal = runtime_seal::findChannel(M, ch)) {
+            Value *delta = runtime_seal::emitDelta(
+                B, seal, runtime_seal::initialValue(seal),
+                Twine("morok.antidbg.memfd.seal.") + ch);
+            Value *chDirty = B.CreateICmpNE(
+                delta, ConstantInt::get(i64, 0),
+                Twine("morok.antidbg.memfd.seal.") + ch + ".dirty");
+            sealDirty = B.CreateOr(sealDirty, chDirty,
+                                   "morok.antidbg.memfd.seal.dirty");
+        }
+    }
+    if (GlobalVariable *poison = M.getGlobalVariable(
+            "morok.antianalysis.poison", /*AllowInternal=*/true)) {
+        auto *poisonLoad =
+            B.CreateLoad(i64, poison, "morok.antidbg.memfd.poison.load");
+        poisonLoad->setVolatile(true);
+        poisonLoad->setAlignment(Align(8));
+        Value *poisonDirty = B.CreateICmpNE(
+            poisonLoad, ConstantInt::get(i64, 0),
+            "morok.antidbg.memfd.poison.dirty");
+        sealDirty = B.CreateOr(sealDirty, poisonDirty,
+                               "morok.antidbg.memfd.seal.dirty");
+    }
+    Value *tcgDetected =
+        emitTcgHypervisorMatch(B, M, "morok.antidbg.memfd.tcg");
+    auto *actionStore =
+        B.CreateStore(ConstantInt::get(i32, kSeccompRetTrap), seccompAction);
+    actionStore->setVolatile(true);
+    actionStore->setAlignment(Align(4));
+    Value *seccompRc = emitLinuxSyscall(
+        B, M, TT, kSeccomp,
+        {ConstantInt::get(ip, kSeccompGetActionAvail), ConstantInt::get(ip, 0),
+         B.CreatePtrToInt(seccompAction, ip,
+                          "morok.antidbg.memfd.seccomp.action.ip")});
+    seccompRc->setName("morok.antidbg.memfd.seccomp.rc");
+    Value *seccompEnosys = B.CreateICmpEQ(
+        seccompRc, ConstantInt::getSigned(ip, kNegEnosys),
+        "morok.antidbg.memfd.seccomp.enosys");
+    // Corroborated user-mode QEMU TCG (CPUID "TCGTCGTCGTCG" + seccomp ENOSYS)
+    // is never true on bare metal, hardware VMs, or full-system Linux kernels;
+    // fold it into anti_debug so anti_debugging-only builds also fail closed
+    // when memfd re-exec is suppressed.
+    Value *emuUser = B.CreateAnd(tcgDetected, seccompEnosys,
+                                 "morok.antidbg.memfd.emu.user");
+    sealFold(B, emuUser, 0x7E4B9A2C1D60583FULL);
+    Value *skipReexec = B.CreateOr(
+        sealDirty,
+        B.CreateOr(tcgDetected, seccompEnosys,
+                   "morok.antidbg.memfd.emu.guard"),
+        "morok.antidbg.memfd.skip");
+    B.CreateCondBr(skipReexec, retBB, readlinkBB);
+
+    IRBuilder<> RLB(readlinkBB);
+    Value *selfPath = ir::emitCloakedSymbol(RLB, M, "/proc/self/exe", rng);
     Value *pathLen = emitLinuxSyscall(
-        B, M, TT, kReadlink,
+        RLB, M, TT, kReadlink,
         {selfPath, pathBuf, ConstantInt::get(ip, kBufBytes - 1)});
     pathLen->setName("morok.antidbg.memfd.readlink");
-    Value *pathOk = B.CreateAnd(
-        B.CreateICmpSGT(pathLen, ConstantInt::get(ip, 0)),
-        B.CreateICmpULT(pathLen, ConstantInt::get(ip, kBufBytes - 1)),
+    Value *pathOk = RLB.CreateAnd(
+        RLB.CreateICmpSGT(pathLen, ConstantInt::get(ip, 0)),
+        RLB.CreateICmpULT(pathLen, ConstantInt::get(ip, kBufBytes - 1)),
         "morok.antidbg.memfd.path.ok");
-    B.CreateCondBr(pathOk, prefixInitBB, retBB);
+    RLB.CreateCondBr(pathOk, prefixInitBB, retBB);
 
     IRBuilder<> PIB(prefixInitBB);
     constexpr std::array<unsigned char, 7> marker = {'/', 'm', 'e', 'm',
@@ -14485,6 +14586,11 @@ Function *emulationDivergenceProbe(Module &M, const Triple &TT) {
     Value *cpuidMismatch = B.CreateOr(leaf0Bad, baselineBad,
                                       "morok.antihook.emu.cpuid.mismatch");
     incrementDiff(B, diff, cpuidMismatch, "morok.antihook.emu.cpuid");
+    // QEMU TCG software emulation advertises CPUID.1.ECX[31] + "TCGTCGTCGTCG"
+    // on leaf 0x40000000 (never emitted by bare metal or hardware hypervisors
+    // like KVM/Hyper-V/VMware/Xen).
+    Value *tcgMatch = emitTcgHypervisorMatch(B, M, "morok.antihook.emu.tcg");
+    incrementDiff(B, diff, tcgMatch, "morok.antihook.emu.tcg");
     emitRdrandCfGap(B, M, fn, diff, ecx);
     emitLinuxX86SemanticGapProbe(B, M, TT, fn, diff);
     emitRetDiff(B, diff);
@@ -16948,6 +17054,27 @@ Function *linuxDbiSignatureProbe(Module &M, ir::IRRandom &rng,
     Value *threadWeak =
         TB.CreateOr(threadSig1, threadSig4, "morok.antihook.dbi.thread.weak");
     TB.CreateOr(threadStrong, threadWeak, "morok.antihook.dbi.thread.sig");
+    // Under qemu-user, QEMU filters itself out of /proc/self/maps and is not
+    // the parent process, but the kernel thread name (PR_GET_NAME) begins with
+    // "qemu-" (e.g. "qemu-x86_64"). Anchor at index 0 with byte constants so
+    // no plaintext marker is emitted.
+    constexpr std::array<std::uint8_t, 5> kQemuComm = {0x71, 0x65, 0x6d, 0x75,
+                                                       0x2d};
+    Value *threadQemu = ConstantInt::getTrue(ctx);
+    for (unsigned i = 0; i < kQemuComm.size(); ++i) {
+        Value *ch = TB.CreateLoad(
+            i8,
+            TB.CreateInBoundsGEP(
+                nameTy, name,
+                {ConstantInt::get(ip, 0), ConstantInt::get(ip, i)}),
+            Twine("morok.antihook.dbi.thread.qemu.ch.") + Twine(i));
+        Value *eq = TB.CreateICmpEQ(
+            ch, ConstantInt::get(i8, kQemuComm[i]),
+            Twine("morok.antihook.dbi.thread.qemu.eq.") + Twine(i));
+        threadQemu = TB.CreateAnd(threadQemu, eq,
+                                  "morok.antihook.dbi.thread.qemu");
+    }
+    incrementDiff(TB, diff, threadQemu, "morok.antihook.dbi.thread.qemu");
     incrementDiff(TB, fridaDiff, threadStrong,
                   "morok.antihook.dbi.frida.thread.self.strong");
     incrementDiff(TB, fridaSoftDiff, threadWeak,
@@ -34422,14 +34549,14 @@ bool antiDebuggingModule(Module &M, ir::IRRandom &rng, bool AllowSelfTrace,
     const Triple tt(M.getTargetTriple());
     const bool startLiveWatchers = !moduleUsesForkOrSignalApis(M);
 
+    // Create the verdict-bound seal up front so both the memfd re-exec guard
+    // and the per-function self-checksum pass can reference it.
+    antiDebugSeal(M, rng);
     if (tt.isOSLinux())
         emitLinuxMemfdReexecCtor(M, rng, tt);
 
     Function *ctor = makeCtorShell(M, "morok.antidbg");
     GlobalVariable *state = antiDebugState(M, rng);
-    // Create the verdict-bound seal up front so it exists before the per-function
-    // self-checksum pass references it; detectors fold into it via sealFold.
-    antiDebugSeal(M, rng);
     if (tt.isOSLinux())
         emitLinuxAntiDebug(M, ctor, state, rng, tt, AllowSelfTrace,
                            startLiveWatchers);
@@ -35097,6 +35224,8 @@ bool antiHookingModule(Module &M, ir::IRRandom &rng,
         addGateCoherencePenalties(B, gate);
         GateDecision decision =
             emitGateDecision(B, state, gate, runtime_seal::kAntiHookChannel);
+        foldPoisonFlag(B, decision.confirmed, 0xA4F6C2E91B537D8BULL,
+                       "morok.antihook.corroborated");
         Value *responseTier = emitGateResponseTier(
             B, state, decision, decision.confirmed,
             runtime_seal::kAntiHookChannel, "morok.gate.response");
@@ -35110,6 +35239,8 @@ bool antiHookingModule(Module &M, ir::IRRandom &rng,
         addGateCoherencePenalties(B, gate);
         GateDecision decision =
             emitGateDecision(B, state, gate, runtime_seal::kAntiHookChannel);
+        foldPoisonFlag(B, decision.confirmed, 0xA4F6C2E91B537D8BULL,
+                       "morok.antihook.corroborated");
         Value *responseTier = emitGateResponseTier(
             B, state, decision, decision.confirmed,
             runtime_seal::kAntiHookChannel, "morok.gate.response");
@@ -35153,8 +35284,9 @@ bool antiHookingModule(Module &M, ir::IRRandom &rng,
     addGateCoherencePenalties(B, gate);
     GateDecision decision =
         emitGateDecision(B, state, gate, runtime_seal::kAntiHookChannel);
-    Value *aggressive = B.CreateAnd(hooked, decision.confirmed,
-                                    "morok.gate.response.aggressive");
+    Value *aggressive = B.CreateAnd(
+        B.CreateOr(hooked, decision.confirmed, "morok.gate.response.trigger"),
+        decision.confirmed, "morok.gate.response.aggressive");
     foldPoisonFlag(B, aggressive, 0xA4F6C2E91B537D8BULL,
                    "morok.antihook.corroborated");
     Value *responseTier = emitGateResponseTier(

@@ -321,3 +321,21 @@ TEST_CASE("virtualizeModule provisions the anti-debug seal channel") {
     CHECK(M->getFunction("morok.vm.vm_target.exec") != nullptr);
     CHECK_FALSE(verifyModule(*M));
 }
+
+TEST_CASE("virtualizeModule folds anti_hook seal channel into VM keystream") {
+    LLVMContext ctx;
+    auto M = parse(ctx, kArith);
+    REQUIRE(M->getFunction("vm_target"));
+
+    auto rng = makeRng(0x900D1);
+    morok::passes::runtime_seal::getChannel(
+        *M, morok::passes::runtime_seal::kAntiHookChannel, rng);
+    const morok::passes::VirtualizationParams params = liftParams();
+    CHECK(morok::passes::virtualizeModule(*M, params, rng));
+
+    Function *Exec = M->getFunction("morok.vm.vm_target.exec");
+    REQUIRE(Exec != nullptr);
+    CHECK(countNamedInstructions(*Exec, "morok.vm.antihook.seal") >= 1u);
+    CHECK(countNamedInstructions(*Exec, "morok.vm.key.anti_hook") >= 1u);
+    CHECK_FALSE(verifyModule(*M));
+}

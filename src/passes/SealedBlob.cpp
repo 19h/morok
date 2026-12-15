@@ -330,6 +330,29 @@ Function *defineAccessor(Module &M, const BlobPlan &Plan,
             runtime_seal::emitKdf64(EB, AntiDelta, Plan.salt0,
                                     "morok.sealed.anti.kdf"),
             "morok.sealed.anti.key");
+        if (runtime_seal::findChannel(M, runtime_seal::kAntiHookChannel)) {
+            Value *HookDelta = runtime_seal::emitChannelDelta(
+                EB, runtime_seal::kAntiHookChannel,
+                "morok.sealed.antihook.delta");
+            Dynamic = EB.CreateXor(
+                Dynamic,
+                runtime_seal::emitKdf64(EB, HookDelta,
+                                        Plan.salt0 ^ Plan.salt1 ^
+                                            0x51C3A7E92D4B8F01ULL,
+                                        "morok.sealed.antihook.kdf"),
+                "morok.sealed.antihook.key");
+        }
+        if (runtime_seal::findChannel(M, runtime_seal::kTracerChannel)) {
+            Value *TracerDelta = runtime_seal::emitChannelDelta(
+                EB, runtime_seal::kTracerChannel, "morok.sealed.tracer.delta");
+            Dynamic = EB.CreateXor(
+                Dynamic,
+                runtime_seal::emitKdf64(EB, TracerDelta,
+                                        Plan.salt0 ^ Plan.salt1 ^
+                                            0xA9E17D35B4C20F67ULL,
+                                        "morok.sealed.tracer.kdf"),
+                "morok.sealed.tracer.key");
+        }
     }
     if (hasSource(Params, "external_proof")) {
         Value *Delta = runtime_seal::emitChannelDelta(

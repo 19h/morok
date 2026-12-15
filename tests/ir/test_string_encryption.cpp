@@ -7,6 +7,7 @@
 
 #include "morok/core/Xoshiro256.hpp"
 #include "morok/ir/IRRandom.hpp"
+#include "morok/passes/RuntimeSeal.hpp"
 #include "morok/passes/StringEncryption.hpp"
 
 #include "llvm/IR/Instructions.h"
@@ -272,5 +273,27 @@ TEST_CASE("stringEncryptModule bindStringSeedToSeal no-op without seal channels"
 
     auto sealRng = makeRng(0x51A8);
     CHECK_FALSE(morok::passes::bindStringSeedToSeal(*M, sealRng));
+    CHECK_FALSE(verifyModule(*M));
+}
+
+TEST_CASE("bindStringSeedToSeal binds anti_hook and tracer seal channels") {
+    LLVMContext ctx;
+    auto M = parse(ctx, kSecretModule);
+
+    auto rng = makeRng(0x51A9);
+    morok::passes::StrEncParams p;
+    p.force_content = {"S3cr3t"};
+    CHECK(morok::passes::stringEncryptModule(*M, p, rng));
+    Function *Seed = M->getFunction("morok.str.seed");
+    REQUIRE(Seed != nullptr);
+
+    morok::passes::runtime_seal::getChannel(
+        *M, morok::passes::runtime_seal::kAntiHookChannel, rng);
+    morok::passes::runtime_seal::getChannel(
+        *M, morok::passes::runtime_seal::kTracerChannel, rng);
+    CHECK(morok::passes::bindStringSeedToSeal(*M, rng));
+
+    CHECK(countNamedInstructions(*Seed, "morok.str.seed.antihook.bound") >= 1u);
+    CHECK(countNamedInstructions(*Seed, "morok.str.seed.tracer.bound") >= 1u);
     CHECK_FALSE(verifyModule(*M));
 }
